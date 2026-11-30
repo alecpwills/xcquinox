@@ -28,7 +28,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from xcquinox.pipeline.solver import SYM_BREAK_SHIFT, _sym_break_diag
+from xcquinox.pipeline.solver import SYM_BREAK_SHIFT, _sym_break_diag, eigh_ignoring_tied_pairs
 
 _EPS64 = float(jnp.finfo(jnp.float64).eps)
 # Orientation-lock strength (orientation_lock.py; production configs pin
@@ -124,3 +124,99 @@ def test_sym_break_diag_restores_bounded_gradient():
     g = _grad_of_degenerate_eigvec_element(d)
     assert bool(jnp.all(jnp.isfinite(g)))
     assert float(jnp.max(jnp.abs(g))) <= 1e8
+
+
+# eigh_ignoring_tied_pairs covers the ties the shift above cannot separate:
+# those of the fictitious orbitals of a shape-padded record, which sit at a
+# Fock diagonal of 1e6 (bitwise equal from a pad size of 167 on) and which
+# Fock noise scatters into ties at any pad size. The tests below pin its
+# numerical contract.
+
+
+def _density_loss(A, nocc, G):
+    """A linear function of the density matrix built from occupied orbitals."""
+    w, v = eigh_ignoring_tied_pairs(A, nocc)
+    occ = jnp.clip(nocc - jnp.arange(A.shape[0]), 0.0, 1.0)
+    D = (v * occ) @ v.T
+    return jnp.sum(D * G)
+
+
+def _assert_tie(A, lo, hi):
+    """eigh returns a bitwise tie in the sorted positions [lo, hi)."""
+    w = np.asarray(jnp.linalg.eigh(A)[0])
+    for i in range(lo, hi - 1):
+        assert w[i] == w[i + 1], (w, i)
+    return w
+
+
+def test_tied_unoccupied_pair_gives_a_finite_gradient():
+    """Two unoccupied orbitals with bitwise-equal eigenvalues: the gradient of
+    a function of the density matrix is finite. The stock rule forms 1/0 on
+    the within-pair terms and multiplies it by the zero cotangent."""
+    A = jnp.diag(jnp.asarray([0.5, 1.5, 3.0, 3.0]))
+    g = np.random.default_rng(101).standard_normal((4, 4))
+    G = jnp.asarray(g + g.T)
+    w = _assert_tie(A, 2, 4)
+    assert w[1] < w[2], w
+    grad = np.asarray(jax.grad(lambda a: _density_loss(a, 1, G))(A))
+    assert np.isfinite(grad).all(), grad
+
+
+def test_tied_occupied_pair_matches_a_central_difference():
+    """Two occupied orbitals with bitwise-equal eigenvalues: the gradient
+    equals the central difference of the density loss along a symmetric
+    perturbation at the degenerate point, where the eigenvectors are not
+    smooth and their equally occupied projector is."""
+    A = jnp.diag(jnp.asarray([0.5, 2.0, 2.0, 4.0]))
+    rng = np.random.default_rng(202)
+    g = rng.standard_normal((4, 4))
+    G = jnp.asarray(g + g.T)
+    h = rng.standard_normal((4, 4))
+    H = jnp.asarray(h + h.T)
+    _assert_tie(A, 1, 3)
+    step = 1.0e-6
+    plus = float(_density_loss(A + step * H, 3, G))
+    minus = float(_density_loss(A - step * H, 3, G))
+    finite_difference = (plus - minus) / (2.0 * step)
+    grad = np.asarray(jax.grad(lambda a: _density_loss(a, 3, G))(A))
+    assert np.isfinite(grad).all(), grad
+    directional = float(np.sum(grad * np.asarray(H)))
+    assert abs(finite_difference - directional) <= 1.0e-6 * max(1.0, abs(finite_difference))
+
+
+def test_tie_across_the_occupation_boundary_stays_nonfinite():
+    """An occupied and an unoccupied orbital with bitwise-equal eigenvalues:
+    the density matrix is not differentiable there and the gradient stays
+    non-finite, since a tied pair is dropped only at equal occupation."""
+    A = jnp.diag(jnp.asarray([0.5, 2.0, 2.0, 4.0]))
+    g = np.random.default_rng(303).standard_normal((4, 4))
+    G = jnp.asarray(g + g.T)
+    _assert_tie(A, 1, 3)
+    grad = np.asarray(jax.grad(lambda a: _density_loss(a, 2, G))(A))
+    assert not np.isfinite(grad).all(), grad
+
+
+def test_untied_matrix_reproduces_the_stock_rule():
+    """No tie: the rule's gradient equals the stock rule's to round-off, with
+    an eigenvalue cotangent and a deliberately asymmetric eigenvector
+    cotangent."""
+    rng = np.random.default_rng(404)
+    g = rng.standard_normal((5, 5))
+    A = jnp.asarray(g + g.T)
+    w = np.asarray(jnp.linalg.eigh(A)[0])
+    assert float(np.abs(np.diff(w)).min()) > 1.0e-4, w
+    aw = jnp.asarray(rng.standard_normal(5))
+    bv = jnp.asarray(rng.standard_normal((5, 5)))
+
+    def loss_new(A_):
+        w_, v_ = eigh_ignoring_tied_pairs(A_, 2)
+        return jnp.sum(w_ * aw) + jnp.sum(v_ * bv)
+
+    def loss_stock(A_):
+        out = jnp.linalg.eigh(A_)
+        return jnp.sum(out.eigenvalues * aw) + jnp.sum(out.eigenvectors * bv)
+
+    new = np.asarray(jax.grad(loss_new)(A))
+    stock = np.asarray(jax.grad(loss_stock)(A))
+    scale = max(float(np.max(np.abs(stock))), 1e-300)
+    assert float(np.max(np.abs(new - stock))) / scale <= 1.0e-12
