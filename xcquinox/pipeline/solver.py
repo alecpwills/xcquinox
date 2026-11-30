@@ -59,7 +59,8 @@ class SolverConfig:
     # byte-identical XLA graph and zero behavior change.
     scf_grad_checkpoint: bool = False
     # DFS (Dick & Fernandez-Serra 2021) tail-weighted SCF-energy loss knobs.
-    # When True, FULL-mode training and eval score a quadratic-weighted window
+    # When True, FULL-mode training together with eval scores a
+    # quadratic-weighted window
     # of the LAST ``scf_loss_tail`` SCF-cycle energies (per-step weight
     # (i/(N-1))**scf_loss_weight_power, rising toward convergence) instead of
     # only the final cycle's energy. This makes the loss penalize a
@@ -211,6 +212,7 @@ class SolverConfig:
 
 import abc
 from typing import NamedTuple
+import jax
 import jax.numpy as jnp
 
 
@@ -237,6 +239,14 @@ DEGENERACY_REG = 1e-10
 # 3e-5 orientation-lock splitting (the shift must not rival it) and
 # the <= 1e-6 Ha Weyl bound on eigenvalue displacement. Enforced by
 # tests/test_sym_break_shift.py.
+#
+# The shift separates the degenerate shells of the physical orbitals, whose
+# eigenvalues are of order 1. It does not keep the fictitious orbitals of a
+# shape-padded record apart: their Fock diagonal is 1e6, where float64
+# resolves 1.2e-10, and the 1e-6 shift leaves bitwise-equal diagonal values
+# from a pad size of 167 on. eigh_ignoring_tied_pairs (below) covers that
+# case, and the Fock noise of a padded training run is kept off the padded
+# block (solver_manual._fock_noise_physical_block).
 SYM_BREAK_SHIFT = 1e-6
 
 # Golden-ratio constant used by the symmetry-breaking diagonal.
@@ -255,6 +265,72 @@ def _sym_break_diag(nao: int, dtype) -> jnp.ndarray:
     """
     idx = jnp.arange(nao, dtype=dtype)
     return SYM_BREAK_SHIFT * jnp.sin(idx * _GOLDEN_RATIO)
+
+
+def _eigh_tied_pairs_fwd(matrix, nocc):
+    # The attribute lookup at call time is deliberate: a test counts these
+    # calls by patching ``jnp.linalg.eigh``. The primal output is that
+    # call's own object, never a rebuilt tuple: inside a ``lax.scan`` the
+    # primitive returns an ``EighResult`` container, and the forward pass of
+    # a custom_vjp must hand back exactly the structure the decorated
+    # function returns.
+    out = jnp.linalg.eigh(matrix)
+    w, v = out
+    return out, (w, v, nocc)
+
+
+def _eigh_tied_pairs_bwd(residuals, cotangents):
+    w, v, nocc = residuals
+    gw, gv = cotangents
+    M = v.T @ gv
+    delta = w[None, :] - w[:, None]
+    n = w.shape[0]
+    occ = jnp.clip(jnp.asarray(nocc, dtype=w.dtype)
+                   - jnp.arange(n, dtype=w.dtype), 0.0, 1.0)
+    tied = (delta == 0.0) & (occ[:, None] == occ[None, :])
+    F = jnp.where(tied, 0.0, 1.0 / jnp.where(tied, 1.0, delta))
+    out = v @ (F * M) @ v.T + (v * gw) @ v.T
+    return 0.5 * (out + out.T), None
+
+
+@jax.custom_vjp
+def eigh_ignoring_tied_pairs(matrix, nocc):
+    """Eigendecomposition of a real symmetric matrix with tied pairs harmless.
+
+    The forward pass is ``jnp.linalg.eigh(matrix)``. The reverse-mode rule
+    of that primitive is nondegenerate perturbation theory: the eigenvector
+    derivative carries ``1 / (w_j - w_i)`` for every pair of orbitals, which
+    is infinite at a pair of bitwise-equal eigenvalues. There it meets an
+    eigenvector cotangent that is exactly zero (an unoccupied orbital) or
+    cancels analytically (two orbitals of equal occupation), and IEEE
+    arithmetic returns ``0 * inf = NaN`` in every parameter of the model.
+
+    The backward pass is the transpose of that rule with one difference: a
+    pair of exactly equal eigenvalues contributes nothing when both orbitals
+    carry the same occupation ``clip(nocc - i, 0, 1)``. That is the exact
+    derivative, not a repair. The density matrix ``(C * occ) @ C.T`` depends
+    on the spectral projectors, whose derivative has no within-subspace
+    terms; for equal occupations the within-pair terms cancel in pairs, and
+    an unoccupied orbital has no cotangent at all. A tie between orbitals
+    of DIFFERENT occupations, fractional ones included, is left as it is:
+    the density matrix is not differentiable there and the result stays
+    non-finite. Where no exact tie exists the pass agrees with the
+    primitive's own rule to round-off.
+
+    ``nocc`` is an ``int`` by default and a traced 0-d array when the
+    record is shape-padded. The tie test is exact equality: adjacent
+    distinct eigenvalues differ by at least one ulp of their magnitude, so
+    ``1 / delta`` overflows only at an exact zero, and a near-tie has a
+    finite factor that the rule keeps.
+
+    ``SYM_BREAK_SHIFT`` separates the degenerate shells of a molecule. This
+    function is the second guard, for the pairs that shift cannot separate:
+    those of the fictitious orbitals of a padded record.
+    """
+    return jnp.linalg.eigh(matrix)
+
+
+eigh_ignoring_tied_pairs.defvjp(_eigh_tied_pairs_fwd, _eigh_tied_pairs_bwd)
 
 
 class MixerState(NamedTuple):

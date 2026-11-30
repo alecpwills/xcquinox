@@ -27,6 +27,7 @@ from xcquinox.pipeline.solver import (
     DEGENERACY_REG,
     SYM_BREAK_SHIFT,
     _sym_break_diag as _symmetry_breaking_perturbation,
+    eigh_ignoring_tied_pairs,
 )
 
 
@@ -60,8 +61,11 @@ def _diagonalize_roothaan(F: jnp.ndarray, S: jnp.ndarray, nocc: int) -> jnp.ndar
     # solver.py block comment + tests/test_sym_break_shift.py. A
     # "gradient-only" form would not lift the forward degeneracy and so
     # would not fix the gradient.
+    # eigh_ignoring_tied_pairs covers the pairs the shift cannot separate:
+    # those of the fictitious orbitals of a shape-padded record, whose
+    # eigenvalues can be bitwise equal (solver.py).
     F_orth = L_inv @ F @ L_inv.T + jnp.diag(_symmetry_breaking_perturbation(nao, F.dtype))
-    _, C_orth = jnp.linalg.eigh(F_orth)
+    _, C_orth = eigh_ignoring_tied_pairs(F_orth, nocc)
     C = L_inv.T @ C_orth
     occ = jnp.clip(nocc - jnp.arange(nao), 0.0, 1.0).astype(F.dtype)
     return 2.0 * (C * occ) @ C.T
@@ -106,11 +110,14 @@ def _diagonalize_roothaan_unrestricted(
     # solver.py block comment + tests/test_sym_break_shift.py. A
     # "gradient-only" form would not lift the forward degeneracy and so
     # would not fix the gradient.
+    # eigh_ignoring_tied_pairs covers the pairs the shift cannot separate:
+    # those of the fictitious orbitals of a shape-padded record, whose
+    # eigenvalues can be bitwise equal (solver.py).
     F_orth = L_inv @ F @ L_inv.T + jnp.diag(_symmetry_breaking_perturbation(nao, F.dtype))
-    _, C_orth = jnp.linalg.eigh(F_orth)
+    _, C_orth = eigh_ignoring_tied_pairs(F_orth, nocc)
     C = L_inv.T @ C_orth
     # Occupation-mask rebuild (diag(occ) weights each orbital by its
-    # occupation, 1 or 0 at an integer count).
+    # occupation: 1 or 0 at an integer count).
     occ = jnp.clip(nocc - jnp.arange(nao), 0.0, 1.0).astype(F.dtype)
     return (C * occ) @ C.T
 
@@ -332,6 +339,33 @@ def _fock_noise(config, cycle, shape, channel: int = 0,
     return n + n.T
 
 
+def _fock_noise_physical_block(config, cycle, shape, mol_data, *, channel=0,
+                               update=None, mol_id=None):
+    """``_fock_noise`` on the physical AO block of a padded record.
+
+    The reference protocol perturbs the molecular Fock matrix. Shape padding
+    extends that matrix with fictitious orbitals, which ``padding.py``
+    keeps decoupled (overlap 1 and core Hamiltonian 1e6 on the diagonal,
+    zeros elsewhere). Noise on that block couples it to the physical
+    orbitals at ``fock_noise_std`` and scatters its eigenvalues at a
+    magnitude where float64 resolves 1.2e-10, so two of them can be
+    bitwise equal (``solver.eigh_ignoring_tied_pairs``).
+
+    The draw is the same full-shape draw as ``_fock_noise``, so every entry
+    inside the physical block is unchanged and only the entries outside it
+    become exactly zero. ``mol_data["n_ao_unpadded"]``, written by the
+    padding pass, is the physical AO count; a record without it is not
+    padded and gets the draw unchanged.
+    """
+    noise = _fock_noise(config, cycle, shape, channel=channel, update=update,
+                        mol_id=mol_id)
+    n_physical = mol_data.get("n_ao_unpadded") if mol_data is not None else None
+    if n_physical is None:
+        return noise
+    inside = jnp.arange(shape[0]) < jnp.asarray(n_physical)
+    return jnp.where(inside[:, None] & inside[None, :], noise, 0.0)
+
+
 def _iterate_scf(config: SolverConfig, body, init_state, forward_only: bool):
     """Drive the per-cycle SCF ``body`` for ``config.max_cycles`` cycles.
 
@@ -492,8 +526,10 @@ def _run_manual_scf_rks(config: SolverConfig, model, mol_data: dict,
         J_cycle = _j_for_cycle(D_cur)
         F = h_core + J_cycle + vxc_nn
         if config.fock_noise_std > 0 and not forward_only:
-            F = F + _fock_noise(config, state.cycles_run, F.shape,
-                                update=noise_update, mol_id=noise_mol_id)
+            # the fictitious orbitals of a padded record take no noise
+            F = F + _fock_noise_physical_block(
+                config, state.cycles_run, F.shape, mol_data,
+                update=noise_update, mol_id=noise_mol_id)
         D_new = _diagonalize_roothaan(F, S, nocc)
         new_mixer_state, D_mixed = mixer.step(state.mixer_state, D_cur, D_new)
         # Compute E_new as a consistent functional of D_mixed: recompute
@@ -621,7 +657,7 @@ def _run_manual_scf_uks(config: SolverConfig, model, mol_data: dict,
 
     # The three live ``P_ab -> block`` maps. ``make_uks_feature_fns`` is the
     # one implementation of the doubled-density convention for a live density
-    # matrix; the energy, the potential and the feature-response term all
+    # matrix; the energy, the potential, and the feature-response term all
     # consume these same closures, so the potential cannot drift from the
     # functional.
     _features_a_of, _features_b_of, _features_tot_of = make_uks_feature_fns(
@@ -868,14 +904,13 @@ def _run_manual_scf_uks(config: SolverConfig, model, mol_data: dict,
         fock_a = h_core + j_total + vxc_nn_a
         fock_b = h_core + j_total + vxc_nn_b
         if config.fock_noise_std > 0 and not forward_only:
-            fock_a = fock_a + _fock_noise(config, state.cycles_run,
-                                          fock_a.shape, channel=0,
-                                          update=noise_update,
-                                          mol_id=noise_mol_id)
-            fock_b = fock_b + _fock_noise(config, state.cycles_run,
-                                          fock_b.shape, channel=1,
-                                          update=noise_update,
-                                          mol_id=noise_mol_id)
+            # the fictitious orbitals of a padded record take no noise
+            fock_a = fock_a + _fock_noise_physical_block(
+                config, state.cycles_run, fock_a.shape, mol_data, channel=0,
+                update=noise_update, mol_id=noise_mol_id)
+            fock_b = fock_b + _fock_noise_physical_block(
+                config, state.cycles_run, fock_b.shape, mol_data, channel=1,
+                update=noise_update, mol_id=noise_mol_id)
         dm_new_a = _diagonalize_roothaan_unrestricted(fock_a, S, nocc_a)
         dm_new_b = _diagonalize_roothaan_unrestricted(fock_b, S, nocc_b)
         D_new = jnp.stack([dm_new_a, dm_new_b], axis=0)

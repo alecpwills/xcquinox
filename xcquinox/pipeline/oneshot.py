@@ -25,6 +25,7 @@ from xcquinox.pipeline.solver import (
     SYM_BREAK_SHIFT,
     SolverBackend,
     _sym_break_diag,
+    eigh_ignoring_tied_pairs,
 )
 
 #: A molecule record carrying this key (a Python bool, static under
@@ -322,7 +323,7 @@ def has_dm_dependent_descriptor(model) -> bool:
 def uks_zeta(rho_a, rho_b):
     """Spin polarization with the production guards, in ONE place.
 
-    The floor, the clip and the tail freeze must be IDENTICAL in the energy
+    The floor, the clip, and the tail freeze must be IDENTICAL in the energy
     (:func:`split_exc_energy_uks`), in the per-spin correlation potential
     (:func:`compute_vc_polarized_per_spin`) and in the feature-derivative
     accumulation, or v_c stops being the exact gradient of E_c. That invariant
@@ -587,7 +588,7 @@ def fixed_density_total_energy(model, mol_data) -> float:
     """Total energy with NN XC on frozen PBE density. No Roothaan step.
 
     E_total = E_non_xc + E_xc^NN[rho_PBE]
-    Used by A, D1 losses and all energy-based evaluation metrics.
+    Used by the A and D1 losses and by all energy-based evaluation metrics.
 
     the UKS branch uses the SPLIT XC energy (exchange spin-scaled per Oliver and
     Perdew, Phys. Rev. A 20, 397 (1979), each channel on its own doubled density
@@ -1035,9 +1036,12 @@ def oneshot_dm_prediction_fast(model, mol_data, solver_config=None) -> jnp.ndarr
         fock_orth_a = L_inv @ fock_a @ L_inv.T + _sb
         fock_orth_b = L_inv @ fock_b @ L_inv.T + _sb
 
-        # Eigendecomposition (JAX-native: preserves grad flow through the solver).
-        _, mo_coeff_orth_a = jnp.linalg.eigh(fock_orth_a)
-        _, mo_coeff_orth_b = jnp.linalg.eigh(fock_orth_b)
+        # Eigendecomposition (JAX-native: preserves grad flow through the
+        # solver). The tied-pair rule of eigh_ignoring_tied_pairs covers the
+        # fictitious orbitals of a shape-padded record, whose eigenvalues
+        # the shift above cannot keep apart (solver.py).
+        _, mo_coeff_orth_a = eigh_ignoring_tied_pairs(fock_orth_a, nocc_a)
+        _, mo_coeff_orth_b = eigh_ignoring_tied_pairs(fock_orth_b, nocc_b)
 
         # Back-transform
         mo_coeff_a = L_inv.T @ mo_coeff_orth_a
@@ -1080,8 +1084,9 @@ def oneshot_dm_prediction_fast(model, mol_data, solver_config=None) -> jnp.ndarr
         fock_orth = (L_inv @ fock @ L_inv.T
                      + jnp.diag(_sym_break_diag(nao, fock.dtype)))
 
-        # Eigendecomposition
-        _, mo_coeff_orth = jnp.linalg.eigh(fock_orth)
+        # Eigendecomposition (the tied-pair rule covers a shape-padded
+        # record, as in the UKS path)
+        _, mo_coeff_orth = eigh_ignoring_tied_pairs(fock_orth, nocc)
 
         # Back-transform
         mo_coeff = L_inv.T @ mo_coeff_orth
