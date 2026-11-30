@@ -1,17 +1,22 @@
 """Tests for xcquinox.pipeline.solver_manual: SCF body correctness."""
+import equinox as eqx
+import jax
 import numpy as np
 import pytest
 import jax.numpy as jnp
 
 import xcquinox.pipeline as pipeline
+from xcquinox.pipeline import solver_manual
 from xcquinox.pipeline.config import MoleculeSpec
 from xcquinox.pipeline.data import precompute_fixed_density_data
+from xcquinox.pipeline.padding import PadTarget, canonicalize_mol_data
 from xcquinox.pipeline.solver import (
     SolverConfig,
     SolverBackend,
     SolverMode,
     run_scf,
 )
+from xcquinox.pipeline.tests.fixtures.molecules import h2_molecule, o_atom
 
 
 def test_scf_energy_computed_from_mixed_dm_consistently():
@@ -206,7 +211,7 @@ def _assert_freeze_semantics(md, max_cycles=4):
     With the freeze the scan stops advancing there (one cycle counted, the
     energy trace held at its first entry). Without it the run is bit-identical
     to the control -- same cycle count, same trace, same density, so the
-    density, the energy, the counter and the mixer state all advanced
+    density, the energy, the counter, and the mixer state all advanced
     unconditionally -- while the ``converged`` flag reports the last cycle's
     criterion, which at this tolerance fires on every cycle, so it still
     reports the convergence the control never reached.
@@ -409,3 +414,165 @@ def test_scf_fock_noise_differs_across_updates_and_molecules():
     rec = dict(md, **{FOCK_NOISE_UPDATE_KEY: jnp.int32(3)})
     np.testing.assert_array_equal(
         exact, np.asarray(run_scf(cfg, model, rec, forward_only=True).energy_trace))
+
+
+# --------------------------------------------------------------------------- #
+# The Fock noise on a shape-padded record: the physical block only, and every
+# draw keyed by its own site, cycle, update, and molecule.
+# --------------------------------------------------------------------------- #
+_NOISE_SHAPE = (7, 7)
+_NOISE_UPDATE, _NOISE_MOL_ID = 483, 7
+
+
+def test_fock_noise_is_masked_to_the_physical_block():
+    """On a padded record the Fock noise is exactly zero outside the physical
+    AO block and bitwise the unmasked draw inside it."""
+    config = SolverConfig(fock_noise_std=1.0e-5, fock_noise_seed=3)
+    mol_data = {"n_ao_unpadded": jnp.asarray(4.0)}
+    masked = np.asarray(solver_manual._fock_noise_physical_block(
+        config, 2, _NOISE_SHAPE, mol_data, channel=1))
+    stock = np.asarray(solver_manual._fock_noise(config, 2, _NOISE_SHAPE, channel=1))
+    assert masked[:4, :4].tobytes() == stock[:4, :4].tobytes()
+    assert (masked[4:, :] == 0.0).all()
+    assert (masked[:, 4:] == 0.0).all()
+    assert not np.signbit(masked[4:, :]).any()
+    assert not np.signbit(masked[:, 4:]).any()
+
+
+@pytest.mark.parametrize("mol_data", [{}, {"n_ao_unpadded": jnp.asarray(7.0)}],
+                         ids=["no_key", "nothing_padded"])
+def test_fock_noise_is_unchanged_on_an_unpadded_record(mol_data):
+    """A record without the key, or one padded by nothing, gets the unmasked
+    draw bitwise, so the SCF of an unpadded run does not change."""
+    config = SolverConfig(fock_noise_std=1.0e-5, fock_noise_seed=3)
+    masked = np.asarray(solver_manual._fock_noise_physical_block(
+        config, 2, _NOISE_SHAPE, mol_data))
+    stock = np.asarray(solver_manual._fock_noise(config, 2, _NOISE_SHAPE))
+    assert masked.tobytes() == stock.tobytes()
+
+
+def _padded_record(molecule):
+    """A small molecule padded by four orbitals and three grid points."""
+    md = precompute_fixed_density_data(
+        molecule, required_keys=("eri",), orientation_lock_strength=0.0)
+    target = PadTarget(n_ao=int(md["s_matrix"].shape[0]) + 4,
+                       n_grid=int(md["grid_weights"].shape[0]) + 3, naux=None)
+    return canonicalize_mol_data(md, target)
+
+
+def _capture_fock(monkeypatch):
+    """Every Fock matrix the SCF hands to a diagonalization."""
+    captured = []
+
+    def wrap(builder):
+        def record(F):
+            # converted here, at run time: at trace time F is a tracer
+            captured.append(np.asarray(F))
+
+        def wrapped(F, S, nocc):
+            jax.debug.callback(record, F, ordered=True)
+            return builder(F, S, nocc)
+        return wrapped
+
+    monkeypatch.setattr(solver_manual, "_diagonalize_roothaan",
+                        wrap(solver_manual._diagonalize_roothaan))
+    monkeypatch.setattr(solver_manual, "_diagonalize_roothaan_unrestricted",
+                        wrap(solver_manual._diagonalize_roothaan_unrestricted))
+    return captured
+
+
+def _record_sites(monkeypatch):
+    """The channel of every noise call at trace time; at run time the cycle
+    counter and the two keys each site passed."""
+    channels, stamps = [], []
+    real = solver_manual._fock_noise
+
+    def keys(k):
+        stamps.append(np.asarray(k))
+
+    def noise(config, cycle, shape, channel=0, update=None, mol_id=None):
+        channels.append(channel)
+        # -1 stands for a key the site did not pass
+        jax.debug.callback(keys, jnp.stack([
+            jnp.asarray(cycle, dtype=jnp.int32),
+            jnp.asarray(-1 if update is None else update, dtype=jnp.int32),
+            jnp.asarray(-1 if mol_id is None else mol_id, dtype=jnp.int32)]),
+            ordered=True)
+        return real(config, cycle, shape, channel=channel, update=update,
+                    mol_id=mol_id)
+
+    monkeypatch.setattr(solver_manual, "_fock_noise", noise)
+    return channels, stamps
+
+
+def _model():
+    arch = pipeline.get_architecture("deep")
+    xnet, cnet = pipeline.create_network_pair(arch, seed=0)
+    return pipeline.AlecGGAModel.from_arch(arch, xnet=xnet, cnet=cnet)
+
+
+@pytest.mark.parametrize("molecule", [h2_molecule, o_atom],
+                         ids=["restricted", "unrestricted"])
+def test_padded_scf_hands_a_clean_fock_matrix_to_the_diagonalization(
+        molecule, monkeypatch):
+    """With Fock noise on, a shape-padded record runs the differentiable SCF
+    and every Fock matrix that reaches a diagonalization equals the core
+    Hamiltonian exactly outside the physical AO block: the fictitious
+    orbitals take no noise."""
+    md = _padded_record(molecule())
+    n_ao = int(md["n_ao_unpadded"])
+    assert md["s_matrix"].shape[0] == n_ao + 4
+    config = SolverConfig(backend=SolverBackend.MANUAL, mode=SolverMode.FULL,
+                          max_cycles=3, fock_noise_std=1.0e-5, fock_noise_seed=0)
+    model = _model()
+    captured = _capture_fock(monkeypatch)
+
+    def total(m):
+        return jnp.sum(run_scf(config, m, md).density_matrix)
+
+    # the model carries a function leaf, so the equinox transform is used
+    eqx.filter_value_and_grad(total)(model)
+
+    assert captured
+    core = np.asarray(md["h_core"])
+    for F in captured:
+        assert F.shape == core.shape
+        rest = F - core
+        assert (rest[n_ao:, :] == 0.0).all()
+        assert (rest[:, n_ao:] == 0.0).all()
+        assert (rest[:n_ao, :n_ao] != 0.0).any()
+
+
+@pytest.mark.parametrize("molecule, channels", [(h2_molecule, [0]),
+                                                (o_atom, [0, 1])],
+                         ids=["restricted", "unrestricted"])
+def test_scf_noise_draws_carry_the_keys_of_their_site(molecule, channels,
+                                                       monkeypatch):
+    """Every Fock-noise draw is keyed by its site's channel, by the cycle it
+    is drawn in, and by the record's update counter and molecule id, so no
+    two channels, cycles, updates, or molecules share a draw."""
+    md = precompute_fixed_density_data(
+        molecule(), required_keys=("eri",), orientation_lock_strength=0.0)
+    md["fock_noise_update"] = jnp.asarray(_NOISE_UPDATE, dtype=jnp.int32)
+    md["fock_noise_mol_id"] = jnp.asarray(_NOISE_MOL_ID, dtype=jnp.int32)
+    # The cycle counter stops advancing once the SCF converges; a tolerance
+    # no energy change can reach keeps the counter of cycle k equal to k.
+    config = SolverConfig(backend=SolverBackend.MANUAL, mode=SolverMode.FULL,
+                          max_cycles=3, conv_tol=1.0e-300,
+                          fock_noise_std=1.0e-5, fock_noise_seed=0)
+    model = _model()
+    seen, stamps = _record_sites(monkeypatch)
+
+    def total(m):
+        return jnp.sum(run_scf(config, m, md).density_matrix)
+
+    eqx.filter_value_and_grad(total)(model)
+
+    n_sites = len(channels)
+    assert seen == channels
+    assert len(stamps) == n_sites * config.max_cycles
+    # within every cycle the sites fire in trace order
+    for j, stamp in enumerate(stamps):
+        assert int(stamp[0]) == j // n_sites, (j, stamp)
+        assert int(stamp[1]) == _NOISE_UPDATE, (j, stamp)
+        assert int(stamp[2]) == _NOISE_MOL_ID, (j, stamp)
