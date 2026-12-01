@@ -1,0 +1,25 @@
+"""Data projection onto parameter space (DPPS) for exchange-correlation fits.
+
+Fritz, Fernandez-Serra, and Soler, J. Chem. Phys. 144, 224101 (2016): the
+functional is parameterized by its values on an interpolation mesh, every
+energy is linear in those values, and the fit is a least-squares problem with
+an informative prior drawn from an ensemble of existing functionals.
+
+- :mod:`xcquinox.dpps.basis`: the cardinal cubic-spline mesh and its coordinates;
+- :mod:`xcquinox.dpps.design`: the data projected onto the mesh (design rows);
+- :mod:`xcquinox.dpps.fit`: the ensemble prior, the smoothness penalty, and the
+  constrained Bayesian fit.
+"""
+from xcquinox.dpps.basis import (SplineAxis, TensorBasis, alpha_coordinate,
+                                 fermi_wavevector, gradient_wavevector,
+                                 reduced_gradient)
+from xcquinox.dpps.design import design_row, first_order_target, reaction_rows
+from xcquinox.dpps.fit import (EnsemblePrior, FitResult, bayesian_fit,
+                                ensemble_prior, smoothness_rows)
+
+__all__ = [
+    "SplineAxis", "TensorBasis", "alpha_coordinate", "fermi_wavevector",
+    "gradient_wavevector", "reduced_gradient", "design_row", "first_order_target",
+    "reaction_rows", "EnsemblePrior", "FitResult", "bayesian_fit",
+    "ensemble_prior", "smoothness_rows",
+]
