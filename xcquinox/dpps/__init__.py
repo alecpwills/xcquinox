@@ -8,11 +8,16 @@ an informative prior drawn from an ensemble of existing functionals.
 - :mod:`xcquinox.dpps.basis`: the cardinal cubic-spline mesh and its coordinates;
 - :mod:`xcquinox.dpps.design`: the data projected onto the mesh (design rows);
 - :mod:`xcquinox.dpps.fit`: the ensemble prior, the smoothness penalty, and the
-  constrained Bayesian fit.
+  constrained Bayesian fit;
+- :mod:`xcquinox.dpps.coverage`: the data's density in parameter space (Eq. 16) and
+  the projection of the data onto it (what the data determine).
 """
 from xcquinox.dpps.basis import (SplineAxis, TensorBasis, alpha_coordinate,
                                  fermi_wavevector, gradient_wavevector,
                                  reduced_gradient)
+from xcquinox.dpps.coverage import (DataProjection, ParameterDensity, combine,
+                                    data_projection, energy_weight_exchange,
+                                    parameter_density)
 from xcquinox.dpps.design import design_row, first_order_target, reaction_rows
 from xcquinox.dpps.fit import (EnsemblePrior, FitResult, bayesian_fit,
                                 ensemble_prior, smoothness_rows)
@@ -21,5 +26,6 @@ __all__ = [
     "SplineAxis", "TensorBasis", "alpha_coordinate", "fermi_wavevector",
     "gradient_wavevector", "reduced_gradient", "design_row", "first_order_target",
     "reaction_rows", "EnsemblePrior", "FitResult", "bayesian_fit",
-    "ensemble_prior", "smoothness_rows",
+    "ensemble_prior", "smoothness_rows", "DataProjection", "ParameterDensity",
+    "combine", "data_projection", "energy_weight_exchange", "parameter_density",
 ]

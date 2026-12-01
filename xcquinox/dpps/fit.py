@@ -223,6 +223,48 @@ def _reduce_constraints(rows, rhs):
     return theta_p, vt[rank:].T
 
 
+def _fit_problem(n_par: int, prior: EnsemblePrior | None, smoothness, constraints,
+                 strict: str):
+    """The prior and constraint parts of Eq. 11 as :func:`bayesian_fit` poses
+    them: ``(centre, prior_rows, theta_p, null)`` with the penalty
+    ``|prior_rows (theta - centre)|^2`` and ``theta`` restricted to
+    ``theta_p + null z``. Shared with ``coverage.data_projection`` so that the
+    projection analyzes exactly the problem the fit solves."""
+    if strict not in _STRICT_MODES:
+        raise ValueError(f"strict must be one of {_STRICT_MODES}, got {strict!r}")
+    if prior is not None and prior.n_params != n_par:
+        raise ValueError(f"the prior has {prior.n_params} parameters, the design {n_par}")
+    centre = np.zeros(n_par) if prior is None else prior.mean
+    prior_rows = np.zeros((0, n_par))
+    con_rows = np.zeros((0, n_par))
+    con_rhs = np.zeros(0)
+    if prior is not None:
+        prior_rows = prior.precision_rows
+        comp = prior.complement()
+        if strict == "paper" and comp.shape[1]:
+            con_rows = comp.T
+            con_rhs = comp.T @ centre
+        elif smoothness is not None and comp.shape[1]:
+            prior_rows = np.vstack([prior_rows,
+                                    np.asarray(smoothness, dtype=np.float64) @ comp @ comp.T])
+    elif smoothness is not None:
+        prior_rows = np.asarray(smoothness, dtype=np.float64)
+    if prior_rows.shape[1] != n_par:
+        raise ValueError(f"smoothness rows have {prior_rows.shape[1]} columns for "
+                         f"{n_par} parameters")
+    if constraints is not None:
+        g, h = constraints
+        g = np.atleast_2d(np.asarray(g, dtype=np.float64))
+        h = np.asarray(h, dtype=np.float64).reshape(-1)
+        if g.shape != (h.shape[0], n_par):
+            raise ValueError(f"constraint rows {g.shape} do not match {h.shape[0]} "
+                             f"values and {n_par} parameters")
+        con_rows = np.vstack([con_rows, g])
+        con_rhs = np.concatenate([con_rhs, h])
+    theta_p, null = _reduce_constraints(con_rows, con_rhs)
+    return centre, prior_rows, theta_p, null
+
+
 def bayesian_fit(design, target, energy_error, prior: EnsemblePrior | None = None,
                  gamma: float = 1.0, smoothness=None, constraints=None,
                  strict: str = "explicit") -> FitResult:
@@ -251,38 +293,8 @@ def bayesian_fit(design, target, energy_error, prior: EnsemblePrior | None = Non
         raise ValueError("design and target must be finite")
     if not gamma >= 0.0:
         raise ValueError(f"gamma must be non-negative, got {gamma}")
-    if prior is not None and prior.n_params != n_par:
-        raise ValueError(f"the prior has {prior.n_params} parameters, the design {n_par}")
-
-    centre = np.zeros(n_par) if prior is None else prior.mean
-    prior_rows = np.zeros((0, n_par))
-    con_rows = np.zeros((0, n_par))
-    con_rhs = np.zeros(0)
-    if prior is not None:
-        prior_rows = prior.precision_rows
-        comp = prior.complement()
-        if strict == "paper" and comp.shape[1]:
-            con_rows = comp.T
-            con_rhs = comp.T @ centre
-        elif smoothness is not None and comp.shape[1]:
-            prior_rows = np.vstack([prior_rows,
-                                    np.asarray(smoothness, dtype=np.float64) @ comp @ comp.T])
-    elif smoothness is not None:
-        prior_rows = np.asarray(smoothness, dtype=np.float64)
-    if prior_rows.shape[1] != n_par:
-        raise ValueError(f"smoothness rows have {prior_rows.shape[1]} columns for "
-                         f"{n_par} parameters")
-    if constraints is not None:
-        g, h = constraints
-        g = np.atleast_2d(np.asarray(g, dtype=np.float64))
-        h = np.asarray(h, dtype=np.float64).reshape(-1)
-        if g.shape != (h.shape[0], n_par):
-            raise ValueError(f"constraint rows {g.shape} do not match {h.shape[0]} "
-                             f"values and {n_par} parameters")
-        con_rows = np.vstack([con_rows, g])
-        con_rhs = np.concatenate([con_rhs, h])
-
-    theta_p, null = _reduce_constraints(con_rows, con_rhs)
+    centre, prior_rows, theta_p, null = _fit_problem(n_par, prior, smoothness,
+                                                     constraints, strict)
     root = np.sqrt(gamma)
     if null.shape[1] == 0:
         theta = theta_p
