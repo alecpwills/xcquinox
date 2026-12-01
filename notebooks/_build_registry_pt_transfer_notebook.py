@@ -98,8 +98,10 @@ def make_grid_config_dict(work_root, archs=None, pretrain_steps=4000):
     density_weight; ClusterResources requires partition, time, mem,
     cpus_per_task, array_throttle, eval_array_throttle,
     max_concurrent_tasks; PretrainConfig.atoms takes FREE-ATOM PAIRS ONLY
-    (molecules cannot be spelled in the yaml pretrain block -- H2O enters
-    training through the library API instead).
+    (an arbitrary molecule cannot be named in the yaml pretrain block; the
+    fixed DFS molecular set and the pool atoms enter through ``dfs_set`` and
+    ``pool_atoms``, which this miniature leaves off -- H2O enters training
+    through the library API instead).
 
     ``archs=None`` sweeps every registered architecture minus deep_gea_3x16
     (43, registry order -- the GEA arm's gate cannot share a run-wide model
@@ -115,8 +117,10 @@ def make_grid_config_dict(work_root, archs=None, pretrain_steps=4000):
 
     Identity: def2-svp, grid level 1, no density fitting, the calibrated
     3.0e-5 orientation lock, the polarized correlation network; model block
-    (parent_anchor false, descriptor_coordinates paper, gate unstated -- the
-    tanh2 default is a no-op on every swept architecture).
+    (parent_anchor false, descriptor_coordinates paper, gate unstated -- each
+    entry keeps its registry gate, tanh(s)^2; the letter's x2 is a different
+    prefactor, (1 - exp(-s^2)) ln(1 + s), and is refused by the meta-GGA
+    networks).
 
     Two waivers are stated with reasons, as the validators require:
 
@@ -299,11 +303,12 @@ def make_grid_config_dict(work_root, archs=None, pretrain_steps=4000):
         "defer_eval": False,
         "model": {
             # Unanchored, paper coordinates (gga_final / v9 letter's block
-            # minus its gate). The gate is deliberately UNSTATED: the tanh2
-            # default is a no-op on every swept architecture (all 43 carry
-            # tanh2 in the registry), while stating x2 -- the letter's value
-            # -- would be refused by every meta-GGA network at pretrain time
-            # (networks.py: the meta rung's gate already carries x2).
+            # minus its gate). The gate is deliberately UNSTATED: every swept
+            # architecture then keeps its registry gate, tanh(s)^2 (all 43
+            # carry it), while stating x2 -- the letter's value, a different
+            # prefactor -- would be refused by every meta-GGA network at
+            # pretrain time (networks.py: the meta rung's gate already
+            # carries x2).
             "parent_anchor": False,
             "descriptor_coordinates": "paper",
         },
@@ -413,7 +418,8 @@ with the fidelity certificate written by the same `fidelity_certificate`
 function the harness stage calls.
 
 Why the split: the yaml pretrain block takes **free-atom pairs only**
-(`PretrainConfig.atoms`; a molecule cannot be spelled there), so every
+(`PretrainConfig.atoms`; an arbitrary molecule cannot be named there, and
+the fixed DFS molecular set enters only through `dfs_set`), so every
 corpus molecule -- H2O, the barrier reactants, the transition states, the
 cations -- enters training through the library route's `MoleculeSpec` list.
 Both routes write the same `<run_root>/pretrain/<arch>/` layout, and
@@ -672,9 +678,10 @@ submits -- dumped to `campaign.yaml`, loaded back through the same validators
   explicit `bh76_mode` (`barrier_height`) because the validator refuses a
   config that leaves it to the default; the model block states
   `parent_anchor: false` and `descriptor_coordinates: paper` (the letter
-  arms' form) and deliberately leaves `ueg_gate` unstated -- the tanh2
-  default is a no-op on every swept architecture, while stating `x2` (the
-  letter's value) would be refused by every meta-GGA network at pretrain
+  arms' form) and deliberately leaves `ueg_gate` unstated -- every swept
+  architecture then keeps its registry gate, tanh(s)^2, while stating `x2`
+  (the letter's value, the different prefactor (1 - exp(-s^2)) ln(1 + s))
+  would be refused by every meta-GGA network at pretrain
   time: the meta rung's gate already carries x2 (`networks.py`). The GEA
   arm, whose `gea_mu='pbe'` pins its gate to x2, is out of this campaign
   for exactly that reason (see the registry cell) and joins in the library

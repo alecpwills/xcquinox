@@ -27,7 +27,7 @@ from pathlib import Path
 import nbformat as nbf
 
 _HERE = Path(__file__).resolve().parent
-CLUSTER_WORK_ROOT = "/gpfs/scratch/awills/xcquinox_runs/registry_pt_prongs"
+CLUSTER_WORK_ROOT = "/gpfs/scratch/awills/xcquinox_runs/registry_pt_prongs_parity"
 SMOKE_WORK_ROOT = "~/.cache/xcquinox/registry_pt_prongs_smoke"
 
 
@@ -66,33 +66,39 @@ def cell_intro(prong):
 Twenty-six architectures -- the MLPs three layers of sixteen nodes (the DFS
 network), the three Kolmogorov-Arnold networks two layers of eight, each
 KAN trained alone on its node (one KAN training reached 26 GB at three of sixteen
-and 21.5 GB at three of eight at the workstation identity) -- are cloned from their parent functional
-on the corpus atoms and fine-tuned on
-the DFS-Letter miniature: six atoms, the Li and C cations, H2O with its W4-11
-atomization energy, the DFS barrier trio's reactants and transition states,
-relaxed CCSD(T) density references. Training runs the production Letter
-pathway at the production identity: 6-311++G(3df,2pd), grid level 3, density
-fitting, 25 differentiable SCF cycles per update, the Letter's channel weights,
-the per-update seed mixture, `adam_plateau` at lr 1e-4, 100 epochs, SCAN seeds
-on the meta-GGA rung.
+and 21.5 GB at three of eight at the workstation identity) -- are pretrained to
+their parent functional (PBE on the GGA rung, SCAN on the meta-GGA rung) with
+the DFS protocol of the v9 letter-parity configuration: the DFS set, the free
+atoms of the BH76 and W4-11 pools, and Na, 20,000 updates; a network enters
+training only after its certificate passes on the full test set. The GGA
+networks carry the published x2 gate. Earlier pretrained networks whose
+records equal this run's are reused instead of pretrained again.
+
+The networks are then trained on the DFS-Letter training set: six atoms, the
+Li and C cations, H2O with its W4-11 atomization energy, and the reactants and
+transition states of the DFS barrier trio, with CCSD(T) density references.
+Training runs the production Letter pathway at the production identity:
+6-311++G(3df,2pd), grid level 3, density fitting, 25 differentiable SCF cycles
+per update, the Letter's channel weights, the per-update seed mixture,
+`adam_plateau` at lr 1e-4, 100 epochs, SCAN seeds on the meta-GGA rung.
 
 This notebook is prong {prong}: {long}. Prong {'B' if prong == 'A' else 'A'} trains
-the same architectures from the same clones and references with the other
-update rule; the two share every prepared artifact.
+the same architectures from the same pretrained networks and references with
+the other update rule; the two share every prepared artifact.
 
 As soon as a network finishes training it is validated self-consistently with
-its own training solver on the 16 corpus species and the proton-transfer path
-points (the water-dimer radical cation pair, a Zundel scan, a neutral dimer
+its own training solver on the 16 training species and the proton-transfer path
+points (the water-dimer radical cation pair, a Zundel scan, and a neutral dimer
 scan): training-reaction errors, the cation barrier against the tracked
-CCSD(T) value, density errors against relaxed CCSD(T) (the DFS Letter's
-Eq. 20) and the combined energy-density score (Eq. 21), beside the pretrained
-clone's and PBE's.
+CCSD(T) value, density errors against CCSD(T) (the DFS Letter's Eq. 20), and
+the combined energy-density score (Eq. 21), beside the pretrained network's
+and PBE's.
 
 **Stages.** The notebook runs in one of two stages (`REGISTRY_PT_STAGE`):
 
-* `prep` -- the campaign and run directory, the pretraining data, the clones
-  and their certificates, the CCSD(T) references, the training specs (once,
-  for both prongs);
+* `prep` -- the campaign and run directory, the pretraining data, the
+  pretrained networks and their certificates, the CCSD(T) references, and
+  the training specs (once, for both prongs);
 * `train` -- workers claim architectures from this prong's work queue, train,
   validate, record, and claim the next; a failure is recorded and the worker
   moves on; the result tables are assembled at the end.
@@ -143,8 +149,6 @@ os.environ.setdefault("XCQUINOX_SEED_ALLOW_GENERATE", "1")
 BASIS = IDENT["basis"]
 GRID_LEVEL = IDENT["grid_level"]
 ORIENTATION_LOCK = IDENT["orientation_lock"]
-DEMO_ARCHS = rpp.DEMO_ARCHS
-GEA_ARCH = rpp.GEA_ARCH
 H2O_COORDS = "O 0.0000 0.0000 0.1173; H 0.0000 0.7572 -0.4692; H 0.0000 -0.7572 -0.4692"
 TIMINGS = {{}}
 JOB_ID = rpp.current_job_id()
@@ -190,7 +194,6 @@ CENSUS = rpp.census(ARCH_CFGS)
 if not SMOKE:
     assert CENSUS == {"total": 26, "gga_mlp": 17, "meta_gga": 6, "kan": 3}, CENSUS
 REGISTERED_SWEEP = [a for a in ARCH_NAMES if a in rpp.REGISTERED_ARCHS]
-assert set(DEMO_ARCHS) <= set(REGISTERED_SWEEP)
 
 print(f"{'architecture':<26} {'family':<8} {'shape':>5}  descriptors")
 for _name, _c in ARCH_CFGS.items():
@@ -205,17 +208,39 @@ print(f"census: {CENSUS}")
 def cell_campaign():
     return code("""
 # The campaign configuration for the harness stages the preparation runs
-# (dry-run submit, datagen, the demos' pretraining and certificate): registry
-# names only, the GEA arm outside the sweep (its x2 gate cannot share the
-# run-wide model block with the meta rungs; it trains in the library route
-# under its own block). Written once by the preparation; every later job
-# rebuilds the dictionary and requires the file on disk to equal it, so no
-# job runs against a configuration it did not describe.
+# (dry-run submit, datagen): registry names only, the GEA arm outside the
+# sweep (a sweep entry resolves under the run-wide model block, which states
+# no gate). The pretraining is the v9 letter-parity protocol: the DFS set, the
+# pool atoms and Na, 20,000 updates, the certificate enforced on the full test
+# set. Earlier pretrained networks stand in for this run's (DONORS) only when
+# their records equal this run's resolution and protocol; the preparation
+# decides that once and writes it into the campaign, and every later job
+# reads it back. Written once by the preparation; every later job rebuilds
+# the dictionary and requires the file on disk to equal it, so no job runs
+# against a configuration it did not describe.
 import yaml
 
 campaign_path = os.path.join(SHARED, "campaign.yaml")
+if os.path.isfile(campaign_path):
+    with open(campaign_path) as _f:
+        DONORS = dict((yaml.safe_load(_f).get("pretrain") or {})
+                      .get("donor_checkpoints") or {})
+elif stage_is("prep"):
+    _probe_path = os.path.join(SHARED, "campaign.donor_probe.yaml")
+    with open(_probe_path, "w") as _f:
+        yaml.safe_dump(rpp.make_campaign_dict(SHARED, REGISTERED_SWEEP, IDENT,
+                                              seed_cache_dir=SEED_CACHE_DIR),
+                       _f, sort_keys=False)
+    _cfg0 = load_grid_config(_probe_path)
+    os.remove(_probe_path)
+    DONORS = rpp.parity_donors(
+        {a: d for a, d in rpp.DONOR_CANDIDATES.items() if a in REGISTERED_SWEEP},
+        _cfg0, lambda a: rpp.resolve(a, _cfg0))
+else:
+    raise RuntimeError("no campaign.yaml: the prep stage has not run")
+print(f"donors (pretrained networks reused): {DONORS or 'none'}")
 campaign = rpp.make_campaign_dict(SHARED, REGISTERED_SWEEP, IDENT,
-                                  seed_cache_dir=SEED_CACHE_DIR)
+                                  seed_cache_dir=SEED_CACHE_DIR, donors=DONORS)
 if not os.path.isfile(campaign_path):
     if not stage_is("prep"):
         raise RuntimeError("no campaign.yaml: the prep stage has not run")
@@ -284,61 +309,26 @@ else:
 """)
 
 
-def cell_harness_pretrain():
-    return code("""
-# The two demonstration architectures through the harness's own pretrain and
-# certificate stages; a failure is recorded, not raised.
-from xcquinox.pipeline.cluster import _pretrain
-
-if stage_is("prep"):
-    _stage_archs = pretrain_stage_archs(cfg)
-    for _arch in DEMO_ARCHS:
-        _ck = pretrain_checkpoint_dir(RUN_DIR, _arch)
-        if os.path.isfile(os.path.join(_ck, "fidelity_certificate.json")):
-            prep_ok(_arch)
-            continue
-        try:
-            _idx = _stage_archs.index(_arch)
-            _t0 = time.time()
-            _rc = _pretrain.main([RUN_DIR, str(_idx)])
-            assert _rc in (0, None), f"pretrain rc {_rc}"
-            _rc = fidelity_lib.main([RUN_DIR, str(_idx)])
-            assert _rc in (0, None), f"certificate rc {_rc}"
-            TIMINGS[f"harness {_arch}"] = time.time() - _t0
-            prep_ok(_arch)
-            print(f"{_arch}: harness pretrain + certificate done")
-        except Exception as _exc:  # noqa: BLE001 -- recorded, the run goes on
-            prep_fail(_arch, "harness_pretrain", f"{type(_exc).__name__}: {_exc}")
-else:
-    print("skipped: not the prep stage")
-""")
-
-
 def cell_resolve():
     return code("""
 # THE identity every model is built at: the architecture with the run's
-# polarization override and model block applied (apply_run_config, the
-# harness's own resolution). The GEA arm resolves under its own block (x2).
-cfg_gea = replace(cfg, model=ModelConfig(parent_anchor=False,
-                                         descriptor_coordinates="paper",
-                                         ueg_gate="x2"))
+# polarization override and its own model block applied (rpp.resolve, through
+# apply_run_config, the harness's own resolution). A GGA network is built
+# under the v9 letter's block, the published x2 gate; a meta-GGA network
+# under the same block without the gate, since its own gate already carries
+# x2. The pretraining spec is the harness's own (pretrain_spec_from_config),
+# every field read from the campaign's pretrain block.
+from xcquinox.pipeline.cluster._pretrain import pretrain_spec_from_config
 
 
 def resolve_arch(name):
-    return apply_run_config(pipeline.get_architecture(name),
-                            cfg_gea if name == GEA_ARCH else cfg)
+    return rpp.resolve(name, cfg)
 
 
 def make_pretrain_spec(arch_name):
-    return pipeline.PretrainSpec(
-        arch=resolve_arch(arch_name),
-        data_dir=cfg.pretrain.data_dir,
-        checkpoint_dir=pretrain_checkpoint_dir(RUN_DIR, arch_name),
-        n_steps=IDENT["pretrain_steps_library"],
-        lr_start=1.0e-3, lr_end=1.0e-5, lr_decay_start=0.5, lr_decay_end=0.9,
-        grad_clip=0.0, seed=42, loss_weighting="rho_w_sampled",
-        parent_density="auto", energy_term_weight=0.0,
-        points_per_system=800, sampling_seed=42)
+    return pretrain_spec_from_config(rpp.cfg_for(arch_name, cfg),
+                                     resolve_arch(arch_name),
+                                     pretrain_checkpoint_dir(RUN_DIR, arch_name))
 
 
 for _a in ARCH_NAMES:
@@ -349,14 +339,16 @@ print(f"{len(ARCH_NAMES)} architectures resolve under the run configuration")
 
 def cell_library_pretrain():
     return code("""
-# The remaining architectures through the library route, one child process
-# each (PREP_WORKERS at a time, default 2); a failed child is recorded and the
-# next architecture starts.
+# Every architecture without a donor is pretrained here, one child process
+# each, PREP_WORKERS at a time (default 2), each child pinned to its own
+# share of the node's cores; a failed child is recorded and the next
+# architecture starts.
 from concurrent.futures import ThreadPoolExecutor
 import pickle
+import queue
 
 if stage_is("prep"):
-    _library = [a for a in ARCH_NAMES if a not in DEMO_ARCHS]
+    _library = [a for a in ARCH_NAMES if a not in DONORS]
     _todo = [a for a in _library if not os.path.isfile(
         os.path.join(pretrain_checkpoint_dir(RUN_DIR, a), "xnet.eqx"))]
     _spec_dir = os.path.join(SHARED, "pretrain_specs")
@@ -368,12 +360,23 @@ if stage_is("prep"):
         "    spec = pickle.load(f)\\n"
         "pipeline.run_pretrain(spec)\\n")
 
+    _workers = int(os.environ.get("PREP_WORKERS", "2"))
+    _cores = sorted(os.sched_getaffinity(0))
+    _share = max(1, len(_cores) // _workers)
+    _slots = queue.Queue()
+    for _i in range(_workers):
+        _slots.put(_cores[_i * _share:(_i + 1) * _share] or _cores)
+
     def _pretrain_one(arch):
         _p = os.path.join(_spec_dir, f"{arch}.pkl")
         with open(_p, "wb") as _f:
             pickle.dump(make_pretrain_spec(arch), _f)
-        _rc = rpp.run_child([sys.executable, "-c", _child, _p],
-                            log_path=os.path.join(SHARED, "logs", f"{arch}.pretrain.log"))
+        _cpus = _slots.get()
+        try:
+            _rc = rpp.run_child([sys.executable, "-c", _child, _p], cpus=_cpus,
+                                log_path=os.path.join(SHARED, "logs", f"{arch}.pretrain.log"))
+        finally:
+            _slots.put(_cpus)
         if _rc == 0:
             prep_ok(arch)
         else:
@@ -381,7 +384,6 @@ if stage_is("prep"):
                       f"{os.path.join(SHARED, 'logs', arch + '.pretrain.log')}")
         return arch, _rc
 
-    _workers = int(os.environ.get("PREP_WORKERS", "2"))
     print(f"library pretraining: {len(_todo)} to run, {len(_library) - len(_todo)} "
           f"cached, {_workers} workers")
     _t0 = time.time()
@@ -543,31 +545,34 @@ print(f"path points: {len(all_points)} ({PT_SPECS_PATH})")
 
 def cell_certificates():
     return code("""
-# Fidelity certificates, library route, on the corpus oracle; a failure is
-# recorded. The gate is released (fidelity.enforce false), the certificate's
-# presence is required by the training gate.
+# Fidelity certificates on the full test set (fidelity.build_oracle_set: the
+# free atoms of BH76 / W4-11, the DFS set at the network's rung, H2O, N2, and
+# CH4), each network under its own model block. A donor carries its own
+# certificate and is not certified again. Under the enforced gate a FAIL is a
+# preparation failure: that network does not enter training, and it is refit
+# alone at a new pretrain.seed.
 if stage_is("prep"):
     _cfg_resolved = load_resolved_run_config(RUN_DIR)
-    _full_oracle = fidelity_lib.build_oracle_set(_cfg_resolved, ARCH_NAMES[0])
-    _corpus_names = {s.name.lower() for s in corpus_specs}
-    _corpus_oracle = tuple(ms for ms in _full_oracle
-                           if ms.name.lower().removeprefix("atom_") in _corpus_names)
-    assert len(_corpus_oracle) >= 3, [m.name for m in _full_oracle][:12]
     _t0 = time.time()
     for _arch in ARCH_NAMES:
-        _ck = pretrain_checkpoint_dir(RUN_DIR, _arch)
-        if os.path.isfile(os.path.join(_ck, "fidelity_certificate.json")):
+        if _arch in DONORS:
             continue
+        _ck = pretrain_checkpoint_dir(RUN_DIR, _arch)
         if not os.path.isfile(os.path.join(_ck, "xnet.eqx")):
             continue   # its pretraining failure is already recorded
-        try:
-            fidelity_lib.fidelity_certificate(
-                _cfg_resolved if _arch != GEA_ARCH else cfg_gea,
-                RUN_DIR, _arch, oracle_set=_corpus_oracle)
+        if not os.path.isfile(os.path.join(_ck, "fidelity_certificate.json")):
+            try:
+                fidelity_lib.fidelity_certificate(
+                    rpp.cfg_for(_arch, _cfg_resolved), RUN_DIR, _arch)
+                print(f"{_arch}: certificate written")
+            except Exception as _exc:  # noqa: BLE001 -- recorded, the run goes on
+                prep_fail(_arch, "certificate", f"{type(_exc).__name__}: {_exc}")
+                continue
+        _ok, _why = rpp.admitted(cfg, RUN_DIR, _arch)
+        if _ok:
             prep_ok(_arch)
-            print(f"{_arch}: certificate written")
-        except Exception as _exc:  # noqa: BLE001 -- recorded, the run goes on
-            prep_fail(_arch, "certificate", f"{type(_exc).__name__}: {_exc}")
+        else:
+            prep_fail(_arch, "certificate", _why)
     TIMINGS["certificates"] = time.time() - _t0
 else:
     print("skipped: not the prep stage")
@@ -583,6 +588,7 @@ def cell_train_specs():
 # every 10 epochs, patience 8, selected on MAE + sqrt(20) * the density
 # deviation, val_best saved beside the final model.
 import pickle
+from xcquinox.pipeline.cluster.grid_config import pretrain_checkpoint_for
 from xcquinox.pipeline.train import _DEFAULT_CHANNEL_WEIGHTS, _training_groups
 
 CHANNEL_WEIGHTS = {"loss_AE": 1.0, "loss_BH76": 1.0, "loss_IP13": 1.0,
@@ -679,7 +685,7 @@ def make_train_spec(arch_name, prong):
         checkpoint_every=1,
         pbe_anchor_weight=0.0, require_atom_anchors=False,
         balancing=GradNormConfig(alpha=1.5),
-        pretrain_checkpoint=pretrain_checkpoint_dir(RUN_DIR, arch_name),
+        pretrain_checkpoint=pretrain_checkpoint_for(cfg, RUN_DIR, arch_name),
         checkpoint_dir=os.path.join(WORK_ROOT_TOP, f"prong_{prong}", "train", arch_name),
     )
 
@@ -690,10 +696,12 @@ def spec_path(arch_name, prong):
 
 _written = 0
 for _arch in ARCH_NAMES:
-    _ck = pretrain_checkpoint_dir(RUN_DIR, _arch)
-    if not os.path.isfile(os.path.join(_ck, "fidelity_certificate.json")):
-        if _arch not in PREP_FAILED and stage_is("train"):
-            prep_fail(_arch, "certificate", "no certificate on disk")
+    # a spec is written only for a network the certificate admits (a donor
+    # through its own certificate)
+    _ok, _why = rpp.admitted(cfg, RUN_DIR, _arch)
+    if not _ok:
+        if _arch not in PREP_FAILED:
+            prep_fail(_arch, "certificate", _why)
         continue
     for _prong in ("A", "B"):
         _p = spec_path(_arch, _prong)
@@ -869,7 +877,6 @@ def build_cells(prong):
         cell_campaign(),
         cell_run_dir(),
         cell_datagen(),
-        cell_harness_pretrain(),
         cell_resolve(),
         cell_library_pretrain(),
         tb.build_cell_18b_staging(),

@@ -27,8 +27,11 @@
 #
 # Submit (from a milan login node):
 #   sbatch hpcjobs/registry_pt_prep.sbatch
-# Work root: $REGISTRY_PT_WORK_ROOT, default below. PREP_WORKERS (default 2)
-# library pretrainings run at a time.
+# Work root: $REGISTRY_PT_WORK_ROOT, default below (the DFS-protocol campaign;
+# the first campaign's tree, registry_pt_prongs, is left as it is).
+# PREP_WORKERS (default 4) pretrainings run at a time, each child pinned to a
+# quarter of the node: the 24 cores per pretraining of the v9 letter-parity
+# configuration (cluster.cpus_per_task).
 #
 # Shell discipline: no `set -e` (conda activation can return non-zero on
 # success); activation verified by its effect; explicit exit code.
@@ -62,12 +65,12 @@ ulimit -u unlimited 2>/dev/null || true
 echo "[regpt-prep] allocation=${SLURM_CPUS_PER_TASK:-unset} -> OMP/MKL/OPENBLAS=$THREADS"
 
 REPO=/gpfs/projects/FernandezGroup/Alec/xcquinox
-WORK_ROOT="${REGISTRY_PT_WORK_ROOT:-/gpfs/scratch/awills/xcquinox_runs/registry_pt_prongs}"
+WORK_ROOT="${REGISTRY_PT_WORK_ROOT:-/gpfs/scratch/awills/xcquinox_runs/registry_pt_prongs_parity}"
 cd "$REPO" || { echo "[regpt-prep] FATAL: no checkout at $REPO"; exit 1; }
 export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
 export JAX_PLATFORMS=cpu JAX_ENABLE_X64=1 MALLOC_ARENA_MAX=2
 export XCQUINOX_SEED_ALLOW_GENERATE=1
-export PREP_WORKERS="${PREP_WORKERS:-2}"
+export PREP_WORKERS="${PREP_WORKERS:-4}"
 mkdir -p "$WORK_ROOT" || { echo "[regpt-prep] FATAL: cannot create $WORK_ROOT"; exit 1; }
 echo "[regpt-prep] work root: $WORK_ROOT; commit $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null)"
 

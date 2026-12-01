@@ -78,11 +78,12 @@ REGISTERED_ARCHS = (
 UNLISTED_ARCHS = ("deep_atomctx_mgga_3x16", "deep_kan_2x8",
                   "deep_kan_geom_2x8", "deep_kan_atomctx_2x8")
 ALL_ARCHS = REGISTERED_ARCHS + UNLISTED_ARCHS
-#: the harness-route demonstration pair (one GGA, one meta-GGA)
-DEMO_ARCHS = ("deep_3x16", "deep_mgga_3x16")
-#: the arm whose x2 gate keeps it out of the run-wide campaign model block
+#: the arm kept out of the campaign sweep: its gradient-expansion term needs
+#: the x2 gate, and a sweep entry resolves under the run-wide model block,
+#: which states no gate (the meta-GGA networks refuse x2)
 GEA_ARCH = "deep_gea_3x16"
-#: the smoke slice: both demos and two of the unregistered entries
+#: the smoke slice: one GGA and one meta-GGA registry entry, and two of the
+#: unregistered entries
 SMOKE_ARCHS = ("deep_3x16", "deep_mgga_3x16", "deep_kan_atomctx_2x8",
                "deep_atomctx_mgga_3x16")
 #: the shape of each family: the MLPs at the DFS network's 3x16, the KANs 2x8
@@ -176,8 +177,10 @@ PRODUCTION_IDENTITY = {
     "auxbasis": None,          # pyscf auto-selects for a Pople basis
     "orientation_lock": 3.0e-5,
     "epochs": 100,
-    "pretrain_steps_harness": 4000,
-    "pretrain_steps_library": 1500,
+    # the DFS pretraining protocol of the v9 letter-parity configuration
+    # (hpcjobs/configs/dfs_step8.v9_dfs_letter_parity.yaml), gate enforced
+    "pretrain_steps": 20000,
+    "enforce_fidelity": True,
     "pt_scan_points": 5,
 }
 #: the workstation smoke: the same code paths at a minutes-scale identity
@@ -195,8 +198,10 @@ SMOKE_IDENTITY = {
     # in-loop validation path (the data build, the coverage-aware score,
     # val_best, the resume keys) is exercised end to end at minutes scale
     "validate_every": 1,
-    "pretrain_steps_harness": 25,
-    "pretrain_steps_library": 5,
+    # the same protocol at 25 steps: no network can pass the certificate, so
+    # the smoke releases the gate (with a reason) to reach training
+    "pretrain_steps": 25,
+    "enforce_fidelity": False,
     "pt_scan_points": 5,
 }
 #: grid level from which the validator refuses the degeneracy waiver
@@ -204,13 +209,22 @@ SMOKE_IDENTITY = {
 _WAIVER_FREE_GRID_LEVEL = 3
 
 
-def make_campaign_dict(work_root, archs, ident, *, seed_cache_dir):
+def make_campaign_dict(work_root, archs, ident, *, seed_cache_dir, donors=None):
     """The campaign configuration as a plain dict, for the harness stages the
-    notebook runs (dry-run submit, datagen, the demos' pretrain and
-    certificate). ``archs`` are REGISTRY names only (every harness stage
-    resolves names); the GEA arm is left out of the sweep because its x2 gate
-    cannot share the run-wide model block with the meta rungs (tanh2) and
-    trains in the library route under its own block. Every value is stated.
+    notebook runs (dry-run submit, datagen). ``archs`` are REGISTRY names only
+    (every harness stage resolves names); the GEA arm is left out of the sweep
+    because a sweep entry must resolve under the run-wide model block, which
+    states no gate (the meta-GGA networks refuse x2). Every architecture is
+    built under its own block (:func:`cfg_for`). Every value is stated.
+
+    The pretrain and fidelity blocks are those of the v9 letter-parity
+    configuration (``hpcjobs/configs/dfs_step8.v9_dfs_letter_parity.yaml``):
+    the DFS set, the pool atoms and Na, ``ident["pretrain_steps"]`` updates,
+    the certificate enforced at 1 kcal/mol (mean) / 1 mHa with the 2 kcal/mol
+    backstop. ``ident["enforce_fidelity"]`` False (the smoke) releases the
+    gate with a stated reason. ``donors`` (arch -> absolute directory, from
+    :func:`parity_donors`) become ``pretrain.donor_checkpoints``.
+
     The degeneracy waiver is stated only below grid level 3, where the
     datagen guard needs it; at grid level 3 with the lock on the validator
     refuses it (grid_config.validate_grid_semantics)."""
@@ -265,16 +279,17 @@ def make_campaign_dict(work_root, archs, ident, *, seed_cache_dir):
         "inputs": inputs,
         "pretrain": {
             "data_dir": f"{work_root}/pretrain_data",
-            "n_steps": int(ident["pretrain_steps_harness"]),
+            "n_steps": int(ident["pretrain_steps"]),
             "lr_start": 1.0e-3, "lr_end": 1.0e-5, "lr_decay_start": 0.5,
             "lr_decay_end": 0.9, "grad_clip": 0.0, "seed": 42,
             "loss_weighting": "rho_w_sampled",
-            "atoms": {"H": 1, "Li": 1, "C": 2, "N": 3, "O": 2, "F": 1},
-            "dfs_set": False, "pool_atoms": False, "parent_density": "auto",
+            "points_per_system": 800, "sampling_seed": 42,
+            "atoms": {"H": 1, "Li": 1, "C": 2, "N": 3, "O": 2, "F": 1, "Na": 1},
+            "dfs_set": True, "pool_atoms": True, "parent_density": "auto",
             "exchange_footing": "paper", "mesh_fraction": 0.3,
-            "energy_term_weight": 0.0, "points_per_system": 800,
-            "sampling_seed": 42, "validation_fraction": 0.0,
-            "validation_seed": 0, "validate_every": 4000, "patience": 0},
+            "energy_term_weight": 0.0, "validation_fraction": 0.0,
+            "validation_seed": 0, "validate_every": 50, "patience": 0,
+            "donor_checkpoints": dict(donors or {})},
         "cluster": {
             "partition": "", "time": "00:30:00", "mem": "4G",
             "cpus_per_task": 4, "array_throttle": 1,
@@ -292,12 +307,155 @@ def make_campaign_dict(work_root, archs, ident, *, seed_cache_dir):
         "defer_eval": False,
         "model": {"parent_anchor": False, "descriptor_coordinates": "paper"},
         "fidelity": {
-            "enforce": False,
-            "override_reason": (
-                "registry-pt prongs: the miniature corpus cannot meet the "
-                "full-oracle tolerances; the certificate is computed on the "
-                "corpus oracle and recorded, the gate is released")},
+            "tol_AE": 1.0, "tol_atom": 1.0, "tol_AE_aggregate": "mae",
+            "tol_AE_max_backstop": 2.0,
+            "override_reason": (None if ident["enforce_fidelity"] else (
+                "registry-pt prong smoke: a 25-step pretraining cannot "
+                "reproduce the parent functional; the certificate is computed "
+                "and recorded, and the gate is released so the smoke reaches "
+                "training and evaluation")),
+            "enforce": bool(ident["enforce_fidelity"])},
     }
+
+
+#: the model block of every GGA network (the v9 letter-parity block: the
+#: published clone's x2 gate); a meta-GGA network takes it without the gate,
+#: since its own gate already carries x2 (networks.py refuses x2 there)
+PARITY_MODEL = {"parent_anchor": False, "descriptor_coordinates": "paper",
+                "ueg_gate": "x2"}
+
+#: earlier pretrained networks that may stand in for this run's own, by
+#: architecture: the v8 arm S products (DFS set, 20,000 steps, x2 gate,
+#: certificate PASS). Each is used only if :func:`parity_donors` finds its
+#: records equal to this run's resolution and protocol.
+DONOR_CANDIDATES = {
+    arch: ("/gpfs/scratch/awills/xcquinox_runs/dfs_step8/v8_dfs_allsc/runs/"
+           f"run_20260924T143620Z/pretrain/{arch}")
+    for arch in ("deep_3x16", "deep_attn_3x16", "deep_geom_3x16",
+                 "deep_geom_attn_3x16")
+}
+
+
+def model_block_for(arch_cfg) -> dict:
+    """The model block ``arch_cfg`` is built under: :data:`PARITY_MODEL` for
+    a GGA network (MLP, KAN, the GEA arm), the same without the gate for a
+    meta-GGA network."""
+    block = dict(PARITY_MODEL)
+    if arch_cfg.meta_gga:
+        block.pop("ueg_gate")
+    return block
+
+
+def cfg_for(name, cfg):
+    """``cfg`` with the model block of architecture ``name``
+    (:func:`model_block_for`); every pretraining spec, certificate and
+    training spec of ``name`` is built under it."""
+    from dataclasses import replace
+
+    from xcquinox.pipeline.cluster.grid_config import ModelConfig
+
+    return replace(cfg, model=ModelConfig(**model_block_for(arch_set([name])[name])))
+
+
+def resolve(name, cfg):
+    """Architecture ``name`` as this run builds it: the raw entry with the run
+    configuration and its own model block applied (``apply_run_config``)."""
+    from xcquinox.pipeline.config import apply_run_config
+
+    return apply_run_config(arch_set([name])[name], cfg_for(name, cfg))
+
+
+def _donor_findings(arch, directory, cfg, resolve_fn) -> list:
+    """Why the pretrained networks in ``directory`` cannot stand in for this
+    run's ``arch``; an empty list when they can."""
+    from dataclasses import replace
+
+    from xcquinox.pipeline.cluster import fidelity
+    from xcquinox.pipeline.cluster.grid_config import load_grid_config
+    from xcquinox.pipeline.pretrain_data_gen import (resolve_parent_density,
+                                                     resolve_pretrain_systems)
+    from xcquinox.pipeline.train import _require_matching_model_class
+
+    found = []
+    d = Path(directory)
+    status, reason, cert = fidelity.read_certificate_status_in(str(d))
+    if status != fidelity.VERDICT_PASS:
+        return [f"certificate {status}: {reason}"]
+    if cert.get("enforced") is not True:
+        found.append("certificate not enforced")
+    tol = cert.get("tolerances") or {}
+    want_tol = {"tol_AE": cfg.fidelity.tol_AE, "tol_atom": cfg.fidelity.tol_atom,
+                "tol_AE_aggregate": cfg.fidelity.tol_AE_aggregate,
+                "tol_AE_max_backstop": cfg.fidelity.tol_AE_max_backstop}
+    if {k: tol.get(k) for k in want_tol} != want_tol:
+        found.append(f"tolerances {tol} differ from {want_tol}")
+    if cert.get("identity") != fidelity.run_identity(cfg):
+        found.append(f"identity {cert.get('identity')} differs from "
+                     f"{fidelity.run_identity(cfg)}")
+    if not all((d / f).is_file() for f in ("xnet.eqx", "cnet.eqx")):
+        found.append("network files missing")
+    else:
+        digests = fidelity.checkpoint_digest_findings(str(d), cert)
+        if digests:
+            found.append(f"network files do not match the certificate: {digests}")
+    arch_cfg = resolve_fn(arch)
+    try:
+        _require_matching_model_class(str(d), arch_cfg)
+    except ValueError as exc:
+        found.append(f"model class: {exc}")
+    md = json.loads((d / "pretrain_metadata.json").read_text())
+    pt = cfg.pretrain
+    parent = resolve_parent_density(arch_cfg, pt.parent_density)
+    n_sys = len(resolve_pretrain_systems(
+        atoms=tuple(tuple(a) for a in pt.atoms), dfs_set=pt.dfs_set,
+        pool_atoms=pt.pool_atoms, reference_xc=parent,
+        slim_set=getattr(pt, "slim_set", "")))
+    want_md = {"pretrain_steps_run": pt.n_steps, "reference_xc": parent,
+               "n_systems": n_sys}
+    got_md = {k: md.get(k) for k in want_md}
+    if got_md != want_md:
+        found.append(f"pretraining record {got_md} differs from {want_md}")
+    # the protocol itself: the donor run's own pretrain block, but for where
+    # its data and donors lived
+    donor_cfg = load_grid_config(str(d.parent.parent / "resolved_config.yaml"))
+    blank = dict(data_dir="", donor_checkpoints={})
+    if replace(donor_cfg.pretrain, **blank) != replace(pt, **blank):
+        found.append("pretraining protocol differs from this run's")
+    return found
+
+
+def parity_donors(candidates, cfg, resolve_fn) -> dict:
+    """The subset of ``candidates`` (arch -> directory) whose pretrained
+    networks may stand in for this run's: certificate PASS and enforced at
+    this run's tolerances and identity, network files that still hash to the
+    certificate's digests, a model class equal to ``resolve_fn(arch)``'s, and
+    a pretraining record and protocol equal to ``cfg.pretrain``. A candidate
+    whose records cannot be read is left out."""
+    keep = {}
+    for arch, directory in candidates.items():
+        try:
+            findings = _donor_findings(arch, directory, cfg, resolve_fn)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            findings = [f"{type(exc).__name__}: {exc}"]
+        if findings:
+            print(f"donor refused for {arch} ({directory}): {'; '.join(findings)}")
+        else:
+            keep[arch] = str(directory)
+    return keep
+
+
+def admitted(cfg, run_dir, arch):
+    """``(admitted, reason)``: whether ``arch`` may enter training. A donor is
+    admitted on a PASS certificate in its own directory; this run's own
+    network through ``fidelity.gate_certificate`` (PASS, or a FAIL the run
+    released with a stated reason)."""
+    from xcquinox.pipeline.cluster import fidelity
+
+    donor = (getattr(cfg.pretrain, "donor_checkpoints", None) or {}).get(arch)
+    if donor:
+        status, reason = fidelity.certificate_status_in(donor)
+        return status == fidelity.VERDICT_PASS, f"donor {donor}: {reason}"
+    return fidelity.gate_certificate(run_dir, arch)
 
 
 def make_solver(arch, ident, *, seed_cache_dir):

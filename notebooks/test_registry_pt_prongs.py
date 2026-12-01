@@ -416,7 +416,7 @@ def test_architecture_set_mlps_3x16_kans_2x8_log_transformed():
     cfgs = rpp.arch_set()
     assert list(cfgs) == list(rpp.ALL_ARCHS)
     assert rpp.census(cfgs) == {"total": 26, "gga_mlp": 17, "meta_gga": 6, "kan": 3}
-    assert set(rpp.SMOKE_ARCHS) <= set(cfgs) and set(rpp.DEMO_ARCHS) <= set(cfgs)
+    assert set(rpp.SMOKE_ARCHS) <= set(cfgs)
     kan = cfgs["deep_kan_atomctx_2x8"]
     assert (kan.network, kan.kan_grid, kan.kan_order, kan.depth, kan.nodes) == (
         "kan", 5, 3, 2, 8)
