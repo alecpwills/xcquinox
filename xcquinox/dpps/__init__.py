@@ -11,6 +11,8 @@ an informative prior drawn from an ensemble of existing functionals.
   constrained Bayesian fit;
 - :mod:`xcquinox.dpps.coverage`: the data's density in parameter space (Eq. 16) and
   the projection of the data onto it (what the data determine).
+- :mod:`xcquinox.dpps.model`: the DPPS functional (r2SCAN plus the mesh correction)
+  through pyscfad's self-consistent field, and its design rows.
 """
 from xcquinox.dpps.basis import (SplineAxis, TensorBasis, alpha_coordinate,
                                  fermi_wavevector, gradient_wavevector,
@@ -21,6 +23,8 @@ from xcquinox.dpps.coverage import (DataProjection, ParameterDensity, combine,
 from xcquinox.dpps.design import design_row, first_order_target, reaction_rows
 from xcquinox.dpps.fit import (EnsemblePrior, FitResult, bayesian_fit,
                                 ensemble_prior, smoothness_rows)
+from xcquinox.dpps.model import (DPPSFunctional, correction_rows, make_eval_xc,
+                                  run_scf, ueg_constraint_rows)
 
 __all__ = [
     "SplineAxis", "TensorBasis", "alpha_coordinate", "fermi_wavevector",
@@ -28,4 +32,5 @@ __all__ = [
     "reaction_rows", "EnsemblePrior", "FitResult", "bayesian_fit",
     "ensemble_prior", "smoothness_rows", "DataProjection", "ParameterDensity",
     "combine", "data_projection", "energy_weight_exchange", "parameter_density",
+    "DPPSFunctional", "correction_rows", "make_eval_xc", "run_scf", "ueg_constraint_rows",
 ]

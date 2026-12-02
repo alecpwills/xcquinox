@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+import jax
 import jax.numpy as jnp
 
 
@@ -50,12 +51,20 @@ class SplineAxis:
 
     ``values(x)`` returns ``(..., m)``: the ``m`` cardinal functions at ``x``.
     Outside ``[t_0, t_{m-1}]`` the argument is held at the nearer end (constant
-    continuation of the edge value), so the basis is bounded on every real
-    input. The hold is a ``where`` on the comparison rather than a min/max, so
-    the derivative at a knot on the edge is the one-sided interior derivative
-    and not JAX's balanced 1/2 at a tie."""
+    continuation of the edge value, ``extrapolate="constant"``, the default),
+    so the basis is bounded on every real input; or, with
+    ``extrapolate="linear"``, the spline continues along its edge tangent,
+    which joins it with a continuous first and second derivative (a natural
+    spline's end curvature is zero) -- for an axis whose edge is a physical
+    limit that rounding crosses, such as ``alpha = 0``. The hold is a
+    ``where`` on the comparison rather than a min/max, so the derivative at a
+    knot on the edge is the one-sided interior derivative and not JAX's
+    balanced 1/2 at a tie."""
 
-    def __init__(self, knots):
+    def __init__(self, knots, extrapolate: str = "constant"):
+        if extrapolate not in ("constant", "linear"):
+            raise ValueError(f"extrapolate must be 'constant' or 'linear', got {extrapolate!r}")
+        self.extrapolate = extrapolate
         t = np.asarray(knots, dtype=np.float64).reshape(-1)
         if t.size < 2:
             raise ValueError(f"SplineAxis needs at least two knots, got {t.size}")
@@ -71,10 +80,18 @@ class SplineAxis:
 
     def values(self, x):
         t = jnp.asarray(self.knots)
-        g = jnp.asarray(self._g)
         x = jnp.asarray(x, dtype=t.dtype)
         lo, hi = self.knots[0], self.knots[-1]
         xc = jnp.where(x < lo, lo, jnp.where(x > hi, hi, x))
+        v = self._inside(xc)
+        if self.extrapolate == "linear":
+            slope = jax.jvp(self._inside, (xc,), (jnp.ones_like(xc),))[1]
+            v = v + (x - xc)[..., None] * slope
+        return v
+
+    def _inside(self, xc):
+        t = jnp.asarray(self.knots)
+        g = jnp.asarray(self._g)
         j = jnp.clip(jnp.searchsorted(t, xc, side="right") - 1, 0, self.size - 2)
         h = t[j + 1] - t[j]
         a = (t[j + 1] - xc) / h
