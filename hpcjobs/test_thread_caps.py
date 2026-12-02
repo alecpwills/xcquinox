@@ -30,6 +30,7 @@ CAPPED_SCRIPTS = (
     "nonempirical_pool.sbatch",
     "registry_pt_prep.sbatch",
     "registry_pt_train.sbatch",
+    "tae25_r2scan_refs.sbatch",
 )
 
 
