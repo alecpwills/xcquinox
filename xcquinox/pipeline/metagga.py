@@ -271,3 +271,39 @@ def compute_alpha(rho, sigma, tau) -> jnp.ndarray:
     alpha_raw = (tau - tau_w) / jnp.maximum(tau_unif, _RHO_FLOOR)
     return jnp.minimum(smooth_positive_part(alpha_raw, _ALPHA_SMOOTHING_WIDTH),
                        _ALPHA_MAX)
+
+
+#: r2SCAN's regularization parameter eta (Furness, Kaplan, Ning, Perdew, and Sun,
+#: J. Phys. Chem. Lett. 11, 8208 (2020), eq. S6; libxc 7.0.0 ``par_r2scan`` and
+#: ``r2scan_values``, the default of both MGGA_X_R2SCAN and MGGA_C_R2SCAN).
+R2SCAN_ETA: float = 0.001
+
+
+def compute_alpha_bar(rho, sigma, tau, eta=R2SCAN_ETA) -> jnp.ndarray:
+    """r2SCAN's regularized iso-orbital indicator
+    ``alpha_bar = (tau - tau_W) / (tau_unif + eta tau_W)`` (Furness et al. 2020,
+    eq. S6; libxc ``r2scan_alpha``), on the same conventions as
+    :func:`compute_alpha`: total density, ``tau_W = sigma / (8 rho)``,
+    ``tau_unif = (3/10)(3 pi^2)^(2/3) rho^(5/3)`` and the same density floor.
+
+    It is 1 at the uniform gas and 0 where one orbital carries the density, as
+    alpha is, and it is bounded where alpha is not: ``alpha_bar <= alpha`` and
+    ``alpha_bar <= (tau - tau_W) / (eta tau_W) <= 1 / eta`` wherever
+    ``tau <= 2 tau_W``. The regularization tempers the indicator's response to
+    the density in a one-orbital tail, where ``rho d alpha / d rho`` grows as
+    ``(5/3) s^2``. Returned raw: no smoothing of the lower bound and no
+    ceiling, since the r2SCAN switching function is defined for every real
+    argument (an exponential branch below zero)."""
+    rho_safe = jnp.maximum(rho, _RHO_FLOOR)
+    tau_w = sigma / (8.0 * rho_safe)
+    tau_unif = (3.0 / 10.0) * (3.0 * jnp.pi ** 2) ** (2.0 / 3.0) * rho_safe ** (5.0 / 3.0)
+    return (tau - tau_w) / jnp.maximum(tau_unif + eta * tau_w, _RHO_FLOOR)
+
+
+def alpha_bar_from_alpha(alpha, p, eta=R2SCAN_ETA) -> jnp.ndarray:
+    """``alpha_bar`` from the raw indicator ``alpha`` and ``p = s^2`` of the same
+    density: ``alpha / (1 + (5/3) eta p)``, exact, since
+    ``tau_W / tau_unif = (5/3) s^2``. Used where a row carries ``alpha`` and the
+    reduced gradient rather than ``tau``, so no ``tau - tau_W`` cancellation is
+    reintroduced."""
+    return alpha / (1.0 + (5.0 / 3.0) * eta * p)
