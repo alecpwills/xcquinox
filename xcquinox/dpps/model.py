@@ -85,6 +85,10 @@ class DPPSFunctional:
         if self.theta_x.shape[0] != x_basis.n_params or self.theta_c.shape[0] != c_basis.n_params:
             raise ValueError("theta sizes must match the bases")
 
+    def energy_density(self, rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b):
+        """E_xc per unit volume at one point (scalars)."""
+        return _energy_density(self, rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b)
+
 
 def _safe(mask, value, fill):
     return jnp.where(mask, value, fill)
@@ -114,9 +118,10 @@ def _x3(alpha):
 
 
 def _x_terms(f, n, sigma, tau):
-    """``(mask, F_x^r2SCAN, prefactor, basis values)`` of one doubled channel,
-    the prefactor being ``n eps_x^LDA(n) g_x(s)`` (the energy per unit
-    correction)."""
+    """``(mask, F_x^r2SCAN, prefactor, basis values, n eps_x^LDA(n))`` of one
+    doubled channel, the prefactor being ``n eps_x^LDA(n) g_x(s)`` (the energy
+    per unit correction); with ``f = None`` the basis values are None (the
+    r2SCAN part alone)."""
     # libxc's threshold is on the spin channel's own density, n / 2, and a
     # density equal to it is kept
     mask = 0.5 * n >= _X_THRESHOLD
@@ -131,14 +136,18 @@ def _x_terms(f, n, sigma, tau):
     pos = s > 0.0
     g_x = jnp.where(pos, 1.0 - jnp.exp(-parents.SCAN_A1 / jnp.sqrt(jnp.where(pos, s, 1.0))), 1.0)
     x3 = _x3(alpha)
-    phi = (f.x_basis.values(k_f, k_g, x3) if f.x_mesh == "wavevector"
-           else f.x_basis.values(s, x3))
+    if f is None:
+        phi = None
+    else:
+        phi = (f.x_basis.values(k_f, k_g, x3) if f.x_mesh == "wavevector"
+               else f.x_basis.values(s, x3))
     return mask, f0, n_ * lda_x(n_) * g_x, phi, n_ * lda_x(n_)
 
 
 def _c_terms(f, rho_a, rho_b, sigma, tau):
     """``(mask, F_c^r2SCAN, prefactor, basis values, baseline energy)``, the
-    prefactor being ``rho eps_c^PW92 h(zeta, alpha)``."""
+    prefactor being ``rho eps_c^PW92 h(zeta, alpha)``; with ``f = None`` the
+    basis values are None (the r2SCAN part alone)."""
     rho = rho_a + rho_b
     mask = rho >= _C_THRESHOLD
     ra = _safe(mask, rho_a, 0.5)
@@ -159,9 +168,22 @@ def _c_terms(f, rho_a, rho_b, sigma, tau):
                                                  parents.R2SCAN_DC)
     # x3 from the spin-scaled indicator alpha / d_s (r2SCAN's, at s = 0): 1 at the
     # uniform gas of every polarization, so the uniform-gas rows hold there too.
-    phi = f.c_basis.values(k_f, k_g, _x3(alpha / d_s), zeta * zeta)
+    phi = None if f is None else f.c_basis.values(k_f, k_g, _x3(alpha / d_s), zeta * zeta)
     base = r_ * pw92c_polarized_scalar(ra, rb)
     return mask, f0, base * h, phi, base
+
+
+def r2scan_energy_density(rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b):
+    """r2SCAN's E_xc per unit volume at one point (scalars), from the
+    expressions and thresholds the DPPS functional's r2SCAN part uses; the
+    parent of the MLXC functionals (:mod:`xcquinox.dpps.mlxc`)."""
+    e = 0.0
+    for rho_s, sig_ss, tau_s in ((rho_a, sigma_aa, tau_a), (rho_b, sigma_bb, tau_b)):
+        mask, f0, _, _, e_lda = _x_terms(None, 2.0 * rho_s, 4.0 * sig_ss, 2.0 * tau_s)
+        e = e + 0.5 * jnp.where(mask, e_lda * f0, 0.0)
+    mask, f0, _, _, base = _c_terms(None, rho_a, rho_b, sigma_aa + 2.0 * sigma_ab + sigma_bb,
+                                    tau_a + tau_b)
+    return e + jnp.where(mask, base * f0, 0.0)
 
 
 def _energy_density(f, rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b):
@@ -203,12 +225,14 @@ def correction_rows(f, weights, rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_
 
 
 def make_eval_xc(f):
-    """The libxc-layout MGGA callback of the functional, for
-    ``solver_pyscfad.install_functional(mf, callback, "MGGA")``: restricted
+    """The libxc-layout MGGA callback of a functional with an
+    ``energy_density(rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b)``
+    method (:class:`DPPSFunctional`, :class:`xcquinox.dpps.mlxc.MLXCFunctional`),
+    for ``solver_pyscfad.install_functional(mf, callback, "MGGA")``: restricted
     rows ``(rho, grad, lapl, tau)``, unrestricted ``(2, 5, N)`` pairs
     ``(rho, grad, tau)``; returns ``exc`` (energy per particle) and
     ``(vrho, vsigma, None, vtau)`` with libxc's shapes."""
-    point = lambda *a: _energy_density(f, *a)               # noqa: E731
+    point = f.energy_density
     uks = jax.jit(jax.vmap(jax.value_and_grad(point, argnums=tuple(range(7)))))
 
     def rks_point(rho, sigma, tau):
@@ -260,12 +284,14 @@ def ueg_constraint_rows(tensor_basis, kg_axis: int, x3_axis: int) -> np.ndarray:
 
 
 def run_scf(atom, basis_name, charge, spin, f, *, grid_level=3,
-            orientation_lock_strength=0.0, conv_tol=1e-9, max_cycle=50):
-    """A pyscfad RKS (``spin = 0``) or UKS run with the DPPS functional
-    installed; the orientation lock (for a degenerate open-shell atom) biases
-    the core Hamiltonian as ``external_refs`` does, and its first-order energy
-    ``tr(dm bias)`` is removed from the returned energy. A run that does not
-    converge is escalated through ``external_refs._converge_scf_tiered``.
+            orientation_lock_strength=0.0, conv_tol=1e-9, max_cycle=50, escalate=True):
+    """A pyscfad RKS (``spin = 0``) or UKS run with the functional ``f`` (any
+    object :func:`make_eval_xc` takes) installed; the orientation lock (for a
+    degenerate open-shell atom) biases the core Hamiltonian as
+    ``external_refs`` does, and its first-order energy ``tr(dm bias)`` is
+    removed from the returned energy. A run that does not converge is
+    escalated through ``external_refs._converge_scf_tiered`` unless
+    ``escalate`` is False, in which case the plain SCF's outcome is returned.
     Returns ``(e_tot, converged, mean_field)``; ``converged`` is False when no
     tier converged."""
     from pyscfad import dft, gto
@@ -295,7 +321,7 @@ def run_scf(atom, basis_name, charge, spin, f, *, grid_level=3,
         hcore = np.asarray(mf.get_hcore()) + bias
         mf.get_hcore = lambda *a, **k: hcore
     mf.kernel()
-    if not mf.converged:
+    if escalate and not mf.converged:
         # the escalation external_refs uses for its reference SCFs (newton,
         # a fresh guess, level shift with damping, canonical orthogonalization),
         # from the plain run's density; a tier the mean field cannot take is skipped

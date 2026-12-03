@@ -13,6 +13,8 @@ an informative prior drawn from an ensemble of existing functionals.
   the projection of the data onto it (what the data determine).
 - :mod:`xcquinox.dpps.model`: the DPPS functional (r2SCAN plus the mesh correction)
   through pyscfad's self-consistent field, and its design rows.
+- :mod:`xcquinox.dpps.mlxc`: the MLXC group's fitted functionals (r2SCAN plus a
+  change tabulated on their kernels' nodes, or as B-splines), run the same way.
 """
 from xcquinox.dpps.basis import (SplineAxis, TensorBasis, alpha_coordinate,
                                  fermi_wavevector, gradient_wavevector,
@@ -24,7 +26,9 @@ from xcquinox.dpps.design import design_row, first_order_target, reaction_rows
 from xcquinox.dpps.fit import (EnsemblePrior, FitResult, bayesian_fit,
                                 ensemble_prior, smoothness_rows)
 from xcquinox.dpps.model import (DPPSFunctional, correction_rows, make_eval_xc,
-                                  run_scf, ueg_constraint_rows)
+                                  r2scan_energy_density, run_scf, ueg_constraint_rows)
+from xcquinox.dpps.mlxc import (MLXCFunctional, SmoothCorrection, TabulatedCorrection,
+                                 load_mlxc)
 
 __all__ = [
     "SplineAxis", "TensorBasis", "alpha_coordinate", "fermi_wavevector",
@@ -33,4 +37,6 @@ __all__ = [
     "ensemble_prior", "smoothness_rows", "DataProjection", "ParameterDensity",
     "combine", "data_projection", "energy_weight_exchange", "parameter_density",
     "DPPSFunctional", "correction_rows", "make_eval_xc", "run_scf", "ueg_constraint_rows",
+    "r2scan_energy_density", "MLXCFunctional", "SmoothCorrection", "TabulatedCorrection",
+    "load_mlxc",
 ]
