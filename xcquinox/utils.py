@@ -822,7 +822,12 @@ def pw92c_polarized_scalar(rho_alpha, rho_beta):
     # the reverse-mode gradient finite at vanishing density.
     ok = rho_sum > 1e-100
     rho_tot = jnp.where(ok, rho_sum, 1.0)
-    zeta = jnp.clip(jnp.where(ok, rho_alpha - rho_beta, 0.0) / rho_tot, -1.0, 1.0)
+    # held in [-1, 1] with a where, not jnp.clip: clip is a min/max pair whose JAX
+    # derivative at an exact tie (a channel with no density, zeta = +-1) is the
+    # balanced 1/2, which would halve the derivative with respect to the empty
+    # channel's density; the value is unchanged.
+    zeta = jnp.where(ok, rho_alpha - rho_beta, 0.0) / rho_tot
+    zeta = jnp.where(zeta > 1.0, 1.0, jnp.where(zeta < -1.0, -1.0, zeta))
     rs = (3 / (4 * jnp.pi * rho_tot)) ** (1 / 3)
 
     def _G(k):

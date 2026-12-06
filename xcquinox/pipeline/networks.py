@@ -334,7 +334,7 @@ class AlecGGA_XNet(eqx.Module):
     # Stored static (constraint params are all static -> no array leaves) so the
     # serialized leaf stream is unchanged.
     constraints: tuple = eqx.field(static=True)
-    # Parent anchor: "pbe" | "scan" | None.
+    # Parent anchor: one of parents.PARENTS ("pbe" | "scan" | "r2scan") or None.
     # The parent's F_x is evaluated on the row's physical inputs and the gated
     # MLP output is added in the PRE-IMAGE of the bounded map, so the network
     # returns the parent when its MLP is zero. Static: it is part of the
@@ -592,7 +592,7 @@ class AlecGGA_XNet(eqx.Module):
 
         # The raw iso-orbital indicator the row's smoothed, capped column
         # encodes (``_raw_indicator``): read by the DFS coordinate x_alpha and
-        # by the SCAN parent. None on the GGA rungs.
+        # by the meta-GGA parents (SCAN, r2SCAN). None on the GGA rungs.
         alpha_raw = None
         alpha_dom = None
         if self.meta_gga:
@@ -755,7 +755,7 @@ class AlecGGA_CNet(eqx.Module):
     metagga_alpha_index: int = eqx.field(default=-1, static=True)
     # Physical constraints enforced intrinsically by the forward (see XNet).
     constraints: tuple = eqx.field(static=True)
-    # Parent anchor, "pbe" | "scan" | None (see AlecGGA_XNet.parent).
+    # Parent anchor, "pbe" | "scan" | "r2scan" | None (see AlecGGA_XNet.parent).
     parent: str | None = eqx.field(default=None, static=True)
     # The coordinates the MLP reads the row in, "legacy" | "dfs" | "paper"
     # (class docstring).

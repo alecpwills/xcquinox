@@ -127,7 +127,8 @@ CHUNKS: tuple[Chunk, ...] = (
         "test_solver_manual_checkpoint.py", "test_solver_manual_df.py",
         "test_solver_manual.py", "test_solver.py", "test_species_matching.py",
         "test_spin_scaling_oracles.py", "test_spin_scaling_precompute.py",
-        "test_spin_scaling_pyscfad.py", "test_spin_scaling_solver_manual.py"),
+        "test_spin_scaling_pyscfad.py", "test_spin_scaling_solver_manual.py",
+        "test_tae25.py"),
         peak=8942),
     Chunk("E1a", _pipeline(
         "test_notebooks_end_to_end.py",
