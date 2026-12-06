@@ -223,8 +223,8 @@ def _reassemble_features_on_grid(
         # Per-channel block: every density-matrix descriptor is evaluated on the
         # symmetric doubled density diag(P_sigma, P_sigma) (Oliver and Perdew,
         # Phys. Rev. A 20, 397 (1979)). Doubling here is sufficient for every
-        # branch below: the meta-GGA branch derives rho, sigma and tau from
-        # dm_arr itself, so it reads 2 rho_sigma, 4 sigma_sigma_sigma and
+        # branch below: the meta-GGA branch derives rho, sigma, and tau from
+        # dm_arr itself, so it reads 2 rho_sigma, 4 sigma_sigma_sigma, and
         # 2 tau_sigma without further change.
         from xcquinox.pipeline.descriptors import doubled_spin_dm
         dm_arr = doubled_spin_dm(dm_arr, spin_channel)
@@ -781,7 +781,7 @@ def _run_pyscfad_scf_impl(config: SolverConfig, model, mol_data: dict) -> SCFRes
         if not is_uks:
             mf.initialize_grids(mol, mol_data["dm_pbe"])
         # Constant rung-3.5 projected-AO A + meta-GGA deriv=1 AO on pyscfad's actual
-        # (pruned) grid, computed once and reused every cycle (None unless the arch
+        # (pruned) grid; computed once and reused every cycle (None unless the arch
         # uses them). Geometry is fixed across the SCF, so both are cycle-invariant.
         _rung35_proj_ao = _maybe_rung35_proj_ao(descriptors, mol, mf.grids.coords)
         _rung35ms_proj_ao = _maybe_rung35ms_proj_ao(descriptors, mol,
@@ -793,7 +793,7 @@ def _run_pyscfad_scf_impl(config: SolverConfig, model, mol_data: dict) -> SCFRes
         def _blocks_on_grid(dm_value, mol_value):
             """Total block plus, for an open shell, the two per-channel blocks
             of the symmetric doubled densities diag(P_a, P_a) / diag(P_b, P_b),
-            all on pyscfad's actual grid. The grid, the overlap and the three
+            all on pyscfad's actual grid. The grid, the overlap, and the three
             cached constant precomputes are fixed across the SCF."""
             common = dict(
                 descriptors=descriptors,
@@ -834,6 +834,14 @@ def _run_pyscfad_scf_impl(config: SolverConfig, model, mol_data: dict) -> SCFRes
     install_functional(mf, eval_xc_callback, "GGA")
     mf.max_cycle = int(config.max_cycles)
     mf.conv_tol = float(config.conv_tol)
+    # pyscfad's kernel ends a converged run with one plain cycle, without
+    # DIIS, and returns that cycle's energy, density, and verdict. That step
+    # is not part of the SCF: where the plain iteration is unstable it can
+    # leave the converged state, and what it returns then depends on
+    # rounding. With the check off, the kernel returns the loop's own last
+    # cycle, as the manual backend does. A run that did not converge never
+    # reached the extra cycle, so it is unchanged.
+    mf.conv_check = False
 
     # Wrap get_veff so the block offset is reset to 0 before pyscfad's
     # numint enters block_loop (each get_veff call == one full pass over

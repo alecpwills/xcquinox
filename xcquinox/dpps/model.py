@@ -310,6 +310,9 @@ def run_scf(atom, basis_name, charge, spin, f, *, grid_level=3,
         m = dft.UKS(mol) if spin else dft.RKS(mol)
         m.grids.level = grid_level
         m.conv_tol = conv_tol
+        # the loop's own last cycle is returned, not the plain cycle that
+        # pyscfad's kernel runs after convergence (the pyscfad backend)
+        m.conv_check = False
         install_functional(m, callback, "MGGA")
         return m
 
