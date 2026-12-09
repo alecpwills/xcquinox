@@ -427,14 +427,14 @@ if not REFS_MAY_COMPUTE:
 
 def cell_val_refs():
     return code("""
-# The manifest validation species' references, prep stage only: their SCAN
+# The manifest validation species' references, in every stage: their SCAN
 # seeds primed into the shared cache (the in-loop check refuses a
 # scan-seeded spec whose validation species lack cached seeds -- without
 # this priming every meta-GGA arm dies at its first validate boundary),
 # then their density references at the production identity from the same
-# (T)-lambda, orbital-unrelaxed driver as the training corpus (cell 19's
-# _ccsd_t_relaxed), stamped with the method and the lock like every
-# reference npz.
+# (T)-lambda, orbital-unrelaxed driver as the training corpus
+# (notebooks/registry_pt_refs.py, one child process per species), stamped
+# with the method and the lock like every reference npz.
 _t0 = time.time()
 _val_manifest = json.loads(Path(
     rpp.REPO, "xcquinox", "pipeline", "data",
@@ -473,56 +473,27 @@ for _row in tqdm(_val_manifest["species"], desc="val seeds",
             seed_density_fit=bool(IDENT["density_fit"]),
             seed_allow_generate=True)
 
-for _row in tqdm(_val_manifest["species"], desc="val CCSD(T) refs",
-                 dynamic_ncols=True):
+_jobs = []
+for _row in _val_manifest["species"]:
     _path = os.path.join(_val_refs_dir, f"{_row['name']}.npz")
     if os.path.isfile(_path):
         continue
-    _mspec = _val_mol_spec(_row)
     # the RESOLVED spec's geometry string (the manifest row's "geometry" is
     # a provenance dict: source + index, not coordinates)
-    mol = gto.M(atom=_mspec.atom, basis=BASIS,
-                charge=_mspec.charge, spin=_mspec.spin, verbose=0)
-    # A species whose (T)-lambda solve does not converge at this footing
-    # (observed: the quartet TS RKT17 at def2-svp) is DEMOTED to
-    # energy-only validation: no density npz is written, the metric's
-    # density term averages over the reference-carrying species, and the
-    # coverage counts state the demotion. No npz means the next run retries
-    # -- a larger footing may converge where this one stalls. The training
-    # corpus's own driver stays untouched (its species are all measured to
-    # converge under its escalation).
-    try:
-        dm_store, dm_total, _dm_ccsd_total, E_ccsd_t, _t1 = _ccsd_t_relaxed(
-            mol, _row["name"])
-    except AssertionError as _exc:
-        print(f"val ref DEMOTED to energy-only ({_row['name']}): {_exc}")
-        continue
-    _require_electron_count(dm_store, mol, _path)
-    _probe = pipeline.precompute_fixed_density_data(
-        pipeline.MoleculeSpec(
-            name=f"{_row['name']}_probe", atom=_mspec.atom,
-            basis=BASIS, charge=_mspec.charge, spin=_mspec.spin,
-            atom_composition=_mspec.atom_composition, grid_level=GRID_LEVEL),
-        orientation_lock_strength=ORIENTATION_LOCK)
-    _ao = np.asarray(_probe["ao_grid"])
-    _w = np.asarray(_probe["grid_weights"])
-    _rho = np.einsum("ij,pi,pj->p", dm_total, _ao, _ao)
-    assert abs(float(np.dot(_rho, _w))
-               - mol.nelectron) / mol.nelectron < 0.01, _row["name"]
-    np.savez(
-        _path,
-        dm_target=dm_store,
-        rho_ref_grid=_rho,
-        ref_density_method="ccsd(t)",
-        E_ref_literature=float(E_ccsd_t),
-        grid_level_used=GRID_LEVEL,
-        basis_used=BASIS,
-        grid_weights=_w,
-        t1_diagnostic=_t1,
-        ccsd_converged=True,
-        density_fit_used=False,
-        orientation_lock_strength=ORIENTATION_LOCK,
-    )
+    _mspec = _val_mol_spec(_row)
+    _jobs.append(refs.validation_job(
+        _row["name"], _mspec, _path, basis=BASIS, grid_level=GRID_LEVEL,
+        orientation_lock=ORIENTATION_LOCK))
+# A species whose (T)-lambda solve does not converge at this footing
+# (observed: the quartet TS RKT17 at def2-svp) is DEMOTED to
+# energy-only validation: no density npz is written, the metric's
+# density term averages over the reference-carrying species, and the
+# coverage counts state the demotion. No npz means the next run retries
+# -- a larger footing may converge where this one stalls. The training
+# corpus keeps the strict rule under the same driver (its species are all
+# measured to converge under the escalation).
+refs.run_references(_jobs, log_dir=os.path.join(SHARED, "logs"),
+                    desc="val CCSD(T) refs", demote=True)
 TIMINGS["val refs"] = time.time() - _t0
 """)
 
