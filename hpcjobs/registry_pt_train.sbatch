@@ -82,7 +82,7 @@ ulimit -u unlimited 2>/dev/null || true
 echo "[regpt-train] allocation=${SLURM_CPUS_PER_TASK:-unset} -> OMP/MKL/OPENBLAS=$THREADS"
 
 REPO=/gpfs/projects/FernandezGroup/Alec/xcquinox
-WORK_ROOT="${REGISTRY_PT_WORK_ROOT:-/gpfs/scratch/awills/xcquinox_runs/registry_pt_prongs}"
+WORK_ROOT="${REGISTRY_PT_WORK_ROOT:-/gpfs/scratch/awills/xcquinox_runs/registry_pt_prongs_parity}"
 cd "$REPO" || { echo "[regpt-train] FATAL: no checkout at $REPO"; exit 1; }
 export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
 export JAX_PLATFORMS=cpu JAX_ENABLE_X64=1 MALLOC_ARENA_MAX=2

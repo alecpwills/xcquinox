@@ -98,8 +98,10 @@ def make_grid_config_dict(work_root, archs=None, pretrain_steps=4000):
     density_weight; ClusterResources requires partition, time, mem,
     cpus_per_task, array_throttle, eval_array_throttle,
     max_concurrent_tasks; PretrainConfig.atoms takes FREE-ATOM PAIRS ONLY
-    (molecules cannot be spelled in the yaml pretrain block -- H2O enters
-    training through the library API instead).
+    (an arbitrary molecule cannot be named in the yaml pretrain block; the
+    fixed DFS molecular set and the pool atoms enter through ``dfs_set`` and
+    ``pool_atoms``, which this miniature leaves off -- H2O enters training
+    through the library API instead).
 
     ``archs=None`` sweeps every registered architecture minus deep_gea_3x16
     (43, registry order -- the GEA arm's gate cannot share a run-wide model
@@ -115,8 +117,10 @@ def make_grid_config_dict(work_root, archs=None, pretrain_steps=4000):
 
     Identity: def2-svp, grid level 1, no density fitting, the calibrated
     3.0e-5 orientation lock, the polarized correlation network; model block
-    (parent_anchor false, descriptor_coordinates paper, gate unstated -- the
-    tanh2 default is a no-op on every swept architecture).
+    (parent_anchor false, descriptor_coordinates paper, gate unstated -- each
+    entry keeps its registry gate, tanh(s)^2; the letter's x2 is a different
+    prefactor, (1 - exp(-s^2)) ln(1 + s), and is refused by the meta-GGA
+    networks).
 
     Two waivers are stated with reasons, as the validators require:
 
@@ -134,7 +138,7 @@ def make_grid_config_dict(work_root, archs=None, pretrain_steps=4000):
     cluster.mail_user / mail_type stay blank on purpose: no script rendered
     from this configuration is ever queued (submit runs in its default
     dry-run; the stage modules are invoked directly), so there is no
-    submission, completion or failure to report, and a blank mail block
+    submission, completion, or failure to report, and a blank mail block
     keeps a local-tutorial configuration from being mistaken for a
     production one.
     """
@@ -299,11 +303,12 @@ def make_grid_config_dict(work_root, archs=None, pretrain_steps=4000):
         "defer_eval": False,
         "model": {
             # Unanchored, paper coordinates (gga_final / v9 letter's block
-            # minus its gate). The gate is deliberately UNSTATED: the tanh2
-            # default is a no-op on every swept architecture (all 43 carry
-            # tanh2 in the registry), while stating x2 -- the letter's value
-            # -- would be refused by every meta-GGA network at pretrain time
-            # (networks.py: the meta rung's gate already carries x2).
+            # minus its gate). The gate is deliberately UNSTATED: every swept
+            # architecture then keeps its registry gate, tanh(s)^2 (all 43
+            # carry it), while stating x2 -- the letter's value, a different
+            # prefactor -- would be refused by every meta-GGA network at
+            # pretrain time (networks.py: the meta rung's gate already
+            # carries x2).
             "parent_anchor": False,
             "descriptor_coordinates": "paper",
         },
@@ -413,7 +418,8 @@ with the fidelity certificate written by the same `fidelity_certificate`
 function the harness stage calls.
 
 Why the split: the yaml pretrain block takes **free-atom pairs only**
-(`PretrainConfig.atoms`; a molecule cannot be spelled there), so every
+(`PretrainConfig.atoms`; an arbitrary molecule cannot be named there, and
+the fixed DFS molecular set enters only through `dfs_set`), so every
 corpus molecule -- H2O, the barrier reactants, the transition states, the
 cations -- enters training through the library route's `MoleculeSpec` list.
 Both routes write the same `<run_root>/pretrain/<arch>/` layout, and
@@ -507,7 +513,7 @@ jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_default_device", jax.devices("cpu")[0])
 import jax.numpy as jnp
 
-from pyscf import gto, dft, scf, cc
+from pyscf import gto, dft, scf
 
 import xcquinox.pipeline
 import xcquinox.pipeline as pipeline
@@ -519,7 +525,6 @@ from xcquinox.pipeline.oneshot import fixed_density_total_energy
 from xcquinox.pipeline.models import AlecGGAModel
 from xcquinox.pipeline.evaluation import run_test
 from xcquinox.pipeline.balancing import GradNormConfig
-from xcquinox.pipeline.orientation_lock import orientation_lock_bias
 from xcquinox.pipeline.cluster.grid_config import (
     ModelConfig,
     load_grid_config,
@@ -537,8 +542,6 @@ from xcquinox.pipeline.cluster.domain import (
 from xcquinox.pipeline.cluster import fidelity as fidelity_lib
 from xcquinox.pipeline.full_benchmark_pools import W411_JSON_PATH
 from xcquinox.pipeline.subset_selection import _make_hb_atoms, _make_pt_atoms
-from xcquinox.pipeline.external_refs import (
-    _require_electron_count, _t1_diagnostic)
 
 # tqdm.auto picks tqdm.notebook.tqdm (ipywidgets) under JupyterLab and
 # tqdm.std.tqdm in a plain script/terminal, so the same symbol gives a
@@ -665,16 +668,17 @@ submits -- dumped to `campaign.yaml`, loaded back through the same validators
 * **cluster** -- SLURM fields are rendered but never submitted (submit runs
   in its default dry-run; the stage modules are invoked directly).
   `mail_user`/`mail_type` stay blank: no script from this configuration is
-  ever queued, so there is no submission, completion or failure to report,
+  ever queued, so there is no submission, completion, or failure to report,
   and a blank mail block keeps a local-tutorial config from being mistaken
   for a production one.
 * **domain_profile / bh76_mode / model** -- the dfs_step7 profile; an
   explicit `bh76_mode` (`barrier_height`) because the validator refuses a
   config that leaves it to the default; the model block states
   `parent_anchor: false` and `descriptor_coordinates: paper` (the letter
-  arms' form) and deliberately leaves `ueg_gate` unstated -- the tanh2
-  default is a no-op on every swept architecture, while stating `x2` (the
-  letter's value) would be refused by every meta-GGA network at pretrain
+  arms' form) and deliberately leaves `ueg_gate` unstated -- every swept
+  architecture then keeps its registry gate, tanh(s)^2, while stating `x2`
+  (the letter's value, the different prefactor (1 - exp(-s^2)) ln(1 + s))
+  would be refused by every meta-GGA network at pretrain
   time: the meta rung's gate already carries x2 (`networks.py`). The GEA
   arm, whose `gea_mu='pbe'` pins its gate to x2, is out of this campaign
   for exactly that reason (see the registry cell) and joins in the library
@@ -1129,7 +1133,7 @@ twenty-one:
 * **the DFS barrier trio's reactants** OH, N2, CH3, HF (geometries from the
   tracked G2/97 trajectory the pool builder itself reads; spins/charges from
   the reaction table's species maps) **and its staged transition states**
-  n2ohts, RKT11, hf2ts (geometries, spins and charges from the tracked BH76
+  n2ohts, RKT11, hf2ts (geometries, spins, and charges from the tracked BH76
   benchmark pool). In barrier mode the trained quantity is
   `E(TS) - sum(E_reactants)`: the chemical products (H, N2O, O, CH4, F2) are
   never staged -- production's barrier staging replaces the product side
@@ -1141,7 +1145,7 @@ atomization-point metadata, and OH enters this corpus only through barrier
 points, which carry no radical flag -- undeclared, its density would train
 at 2000x the production weight. **h_species is (H, Li)**, the Dick
 regularizer set: L6's density records are every compound PLUS the neutral
-h_species atoms, so H and Li carry CCSD(T) density targets while O, C, N, F
+h_species atoms; H and Li carry CCSD(T) density targets while O, C, N, F
 stay energy-anchor-only.
 
 The density references are **(T)-lambda CCSD(T)** 1-RDMs (orbital-unrelaxed):
@@ -1149,6 +1153,9 @@ converged canonical (locked) HF -> CCSD/UCCSD -> the (T)-lambda equations ->
 the (T)-corrected RDM (pyscf's opt-in `ccsd_t_lambda` / `ccsd_t_rdm`
 modules; the make_rdm1 call includes the HF occupancy, and the UHF variant
 returns the spin pair).
+The records are made by `notebooks/registry_pt_refs.py`: one child process
+per solved species, as many at a time as the node has shares of eight
+cores, each record written to a temporary file and moved into place.
 The npz mechanism is the package's own: `MoleculeSpec.external_data_path`
 whitelists `dm_target` / `rho_ref_grid` onto the record, and the density
 channel trains the model's *self-consistent* density against them at the
@@ -1201,7 +1208,7 @@ _traj = {a.get_chemical_formula(): a for a in _g297}
 assert set(_traj) >= set(_mol_spec), "the G2/97 trajectory lacks a reactant"
 
 # the staged transition states from the tracked BH76 benchmark pool
-# (geometry string, spin, charge and composition all from the json entry)
+# (geometry string, spin, charge, and composition all from the json entry)
 with open(Path(pipeline.__file__).resolve().parent
           / "data" / "bh76_full_pool.json") as _f:
     ts_entries = {e["name"]: e for e in json.load(_f)["species"]
@@ -1306,88 +1313,20 @@ ENERGY_ONLY_NAMES = ("O", "C", "N", "F", "Li+", "C+")
 print(f"W4-11 AE(H2O) = {AE_W411_KCAL:.3f} kcal/mol = {AE_HA:.8f} Ha")
 print(f"atom anchors (Chakravorty): {ATOM_ANCHORS}")
 
-def _ccsd_t_relaxed(mol, tag):
-    """Converged canonical (locked) HF -> CCSD/UCCSD -> the (T)-lambda
-    equations -> the (T)-lambda CCSD(T) 1-RDM, orbital-unrelaxed (pyscf's
-    opt-in ccsd_t_lambda / ccsd_t_rdm modules; with_mf, so the HF occupancy
-    is included; the UHF variant returns the spin pair). The orientation
-    lock biases the HF core
-    exactly as the package's own CCSD reference generation does, so the
-    reference and the functional's SCF lock the same degenerate component.
-
-    Returns (dm_relaxed, dm_total, dm_ccsd_total, E_ccsd_t, t1): dm_relaxed
-    keeps the shape the record's dm_pbe carries (the per-spin pair for open
-    shells -- data.py refuses a dm_target of any other shape), and the grid
-    projection below contracts the spin-summed dm_total.
-    """
-    from pyscf.cc import ccsd_t_lambda, ccsd_t_rdm
-    from pyscf.cc import uccsd_t_lambda, uccsd_t_rdm
-    from xcquinox.pipeline.external_refs import (
-        _build_hf_meanfield, _converge_scf_tiered)
-    # the package's own reference path: tiered HF convergence (plain DIIS
-    # -> SOSCF/newton -> ...) with the orientation lock applied
-    # idempotently on every tier, so the reference and the functional's
-    # SCF lock the same degenerate component
-    _is_uhf = mol.spin != 0
-    _locked = None
-    if ORIENTATION_LOCK:
-        _bare = _build_hf_meanfield(mol, _is_uhf)
-        _locked = (np.asarray(_bare.get_hcore())
-                   + orientation_lock_bias(mol, ORIENTATION_LOCK))
-    mf_hf = _converge_scf_tiered(
-        lambda: _build_hf_meanfield(mol, _is_uhf),
-        dm0=None, is_uks=_is_uhf, locked_hcore=_locked)
-    assert mf_hf.converged, tag
-    mycc = cc.UCCSD(mf_hf) if mol.spin else cc.CCSD(mf_hf)
-    mycc.kernel()
-    if not mycc.converged:
-        # a stalled amplitude iteration (measured on the RKT11 triplet TS:
-        # a tight limit cycle at fixed e_corr that the plain restart, damped
-        # amplitudes and a looser tolerance all fail to break) -- a FRESH
-        # solve with a wide DIIS space from the MP2 start escapes it; a
-        # restart from the stalled amplitudes does not, even under the
-        # wide DIIS (measured, smoke run 4)
-        mycc = cc.UCCSD(mf_hf) if mol.spin else cc.CCSD(mf_hf)
-        mycc.diis_space = 20
-        mycc.max_cycle = 300
-        mycc.kernel()
-    assert mycc.converged, tag
-    eris = mycc.ao2mo()
-    _lam = uccsd_t_lambda if mol.spin else ccsd_t_lambda
-    _rdm = uccsd_t_rdm if mol.spin else ccsd_t_rdm
-    # The (T)-lambda solve reads its DIIS space off the CC object, so it is
-    # set explicitly here. At pyscf's default space of 6 the iteration crawls
-    # or stalls on open-shell points (measured at def2-svp: cation_pt 462
-    # cycles; RKT11 not converged in 2000), while a space of 20 converges
-    # every measured species in <= 72 cycles (cation_pt 28, RKT11 36, n2ohts
-    # 30, hf2ts 72). Where both spaces converge, the (T)-lambda 1-RDMs agree to
-    # within 6e-8 (hf2ts 7e-9, n2ohts 1e-8, cation_pt 5e-8). RKT11 previously
-    # converged only because the CCSD restart above builds a fresh object
-    # with the wide space. max_cycle 300 remains the bound.
-    mycc.diis_space = 20
-    conv, l1, l2 = _lam.kernel(mycc, eris, mycc.t1, mycc.t2,
-                                max_cycle=300)
-    assert conv, (tag, "the (T)-lambda solve did not converge")
-    dm_t = np.asarray(_rdm.make_rdm1(mycc, mycc.t1, mycc.t2, l1, l2,
-                                     eris, ao_repr=True))
-    # AO representation throughout: every consumer contracts the DM against
-    # AO products, and pyscf's make_rdm1 defaults to MO space --
-    # shape-compatible garbage in those contractions (external_refs.py makes
-    # the same call, with the same electron-count refusal used below).
-    dm_ccsd = np.asarray(mycc.make_rdm1(ao_repr=True))
-    if mol.spin:
-        dm_store, dm_total = dm_t, dm_t[0] + dm_t[1]
-        dm_ccsd_total = dm_ccsd[0] + dm_ccsd[1]
-    else:
-        dm_store, dm_total, dm_ccsd_total = dm_t, dm_t, dm_ccsd
-    E_ccsd_t = float(mf_hf.e_tot + mycc.e_corr + mycc.ccsd_t())
-    # the package's T1 diagnostic (Lee-Taylor; for UCCSD the spin-orbital
-    # norm normalized to the restricted value at closed shell)
-    return dm_store, dm_total, dm_ccsd_total, E_ccsd_t, _t1_diagnostic(mycc)
-
+# The references are made by notebooks/registry_pt_refs.py: the solve the
+# cells ran, moved there unchanged, run by one child per solved species --
+# as many at a time as the node has shares of eight cores, each record
+# written to a temporary file and moved into place.
+_notebooks = str(Path(xcquinox.__file__).resolve().parents[1] / "notebooks")
+if _notebooks not in sys.path:
+    sys.path.insert(0, _notebooks)
+import registry_pt_refs as refs
 
 _t0 = time.time()
-for _spec in tqdm(corpus_specs, desc="corpus CCSD(T) refs", dynamic_ncols=True):
+_anchored = {"H": ATOM_ANCHORS["H"], "Li": ATOM_ANCHORS["Li"],
+             "h2o": float(E_REF_H2O)}
+_jobs = []
+for _spec in corpus_specs:
     _path = os.path.join(ext_data_dir, f"{_spec.name}.npz")
     # cached like every other artifact: a resumed run reuses the reference
     # npz on disk (delete a file to recompute that species)
@@ -1397,60 +1336,16 @@ for _spec in tqdm(corpus_specs, desc="corpus CCSD(T) refs", dynamic_ncols=True):
         # energy-only records: the atom anchors from the package table (the
         # cations record their neutral element's anchor -- an inert
         # placeholder; cations are neither compounds nor density targets)
-        np.savez(_path, E_ref_literature=float(
-            ATOM_ANCHORS[_spec.name.rstrip("+")]))
+        refs.energy_only_record(
+            _path, ATOM_ANCHORS[_spec.name.rstrip("+")])
         continue
     assert _spec.name in RHO_TARGET_NAMES, _spec.name
-    mol = gto.M(atom=_spec.atom, basis=BASIS, charge=_spec.charge,
-                spin=_spec.spin, verbose=0)
-    dm_store, dm_total, dm_ccsd_total, E_ccsd_t, _t1 = _ccsd_t_relaxed(
-        mol, _spec.name)
-    _require_electron_count(dm_store, mol, _path)
-    # the (T)-vs-CCSD density delta: small and nonzero on every correlated
-    # species (the mutation killer for a driver that silently returns the
-    # CCSD density). One-electron species (H) are the physical exception --
-    # CCSD is already exact there, the (T) correction vanishes and the delta
-    # is exactly zero, recorded rather than asserted.
-    _delta = float(np.max(np.abs(dm_total - dm_ccsd_total)))
-    if mol.nelectron > 1:
-        assert _delta > 0.0, (_spec.name, _delta)
-    # grid projection on the record's own quadrature: two independent grid
-    # builds disagree at the same level (pyscf prunes during kernel(); the
-    # package pins its own pruning/cutoffs), so the projection consumes a
-    # probe record's ao_grid/grid_weights rather than a hand-built grid
-    _probe = pipeline.precompute_fixed_density_data(
-        pipeline.MoleculeSpec(
-            name=f"{_spec.name}_probe", atom=_spec.atom, basis=BASIS,
-            charge=_spec.charge, spin=_spec.spin,
-            atom_composition=_spec.atom_composition,
-            grid_level=GRID_LEVEL),
-        orientation_lock_strength=ORIENTATION_LOCK)
-    _ao = np.asarray(_probe["ao_grid"])
-    _w = np.asarray(_probe["grid_weights"])
-    _rho = np.einsum("ij,pi,pj->p", dm_total, _ao, _ao)
-    # the projected density integrates to the electron count on this
-    # quadrature (loose 1%: grid level 1); the exact trace check above
-    # catches a basis mix-up, this one catches a projection slip
-    assert abs(float(np.dot(_rho, _w))
-               - mol.nelectron) / mol.nelectron < 0.01, _spec.name
-    _e_ref = {"H": ATOM_ANCHORS["H"], "Li": ATOM_ANCHORS["Li"],
-              "h2o": float(E_REF_H2O)}.get(_spec.name, E_ccsd_t)
-    np.savez(
-        _path,
-        dm_target=dm_store,
-        rho_ref_grid=_rho,
-        ref_density_method="ccsd(t)",
-        E_ref_literature=float(_e_ref),
-        grid_level_used=GRID_LEVEL,
-        basis_used=BASIS,
-        grid_weights=_w,
-        t1_diagnostic=_t1,
-        ccsd_converged=True,
-        density_fit_used=False,
-        orientation_lock_strength=ORIENTATION_LOCK,
-    )
-    print(f"  {_spec.name:<7} E_ccsd(T) = {E_ccsd_t:.6f} Ha  "
-          f"(T)-delta = {_delta:.2e}  t1 = {_t1:.3f}")
+    _jobs.append(refs.corpus_job(
+        _spec, _path, basis=BASIS, grid_level=GRID_LEVEL,
+        orientation_lock=ORIENTATION_LOCK,
+        energy_reference=_anchored.get(_spec.name)))
+refs.run_references(_jobs, log_dir=os.path.join(WORK_ROOT, "logs"),
+                    desc="corpus CCSD(T) refs")
 TIMINGS["corpus CCSD(T) refs"] = time.time() - _t0
 '''
     return code(source)
@@ -1662,7 +1557,7 @@ library route states each field explicitly):
 
 **The cost gate.** Self-consistent training is expensive, so before the
 sweep a measurement cell times one architecture at 1 and 2 epochs in a
-subprocess and differences the walls (startup, imports and the first-epoch
+subprocess and differences the walls (startup, imports, and the first-epoch
 compile cancel), giving the steady per-update cost; the same child reports
 its peak RSS, which sets the worker memory budget. The train-run cell then
 projects the FULL sweep (44 archs x 720 updates / workers) and asserts it
@@ -1842,7 +1737,7 @@ print(f"targets: {TARGETS}")
 
 def build_cell_24b_measure():
     source = '''# The cost gate's measurement: time one architecture at 1 and 2 epochs in
-# a subprocess (startup, imports and the first-epoch compile cancel in the
+# a subprocess (startup, imports, and the first-epoch compile cancel in the
 # difference -- the progress callback fires per EPOCH, so there is no
 # per-update wall to read off a single run), and read the child's own peak
 # RSS (ru_maxrss), which sets the training worker's memory budget.
@@ -1974,7 +1869,7 @@ if _todo:
     # record is still needed, for the readout identity checks), and the jax
     # executable caches from the pretrain/certificate stages hold several
     # GiB more. The 2026-11-04 LLVM section-memory failures (smoke runs 9
-    # and 10, at 3 and 2 workers) were compile transients landing on top of
+    # and 10, each at 3 and 2 workers) were compile transients landing on top of
     # this arena; a slimmer kernel is what makes the wave fit.
     def _rss_gib():
         with open("/proc/self/status") as _st:
@@ -2143,8 +2038,9 @@ for _s in cation_points:
 
 
 def build_cell_29_pt_ccsd():
-    source = """# (T)-lambda CCSD(T) references per path point (the corpus driver's helper),
-# cached; the DMs are the frozen densities every barrier is evaluated on.
+    source = """# (T)-lambda CCSD(T) references per path point (the corpus's own driver,
+# notebooks/registry_pt_refs.py), cached; the DMs are the frozen densities
+# every barrier is evaluated on. One child process per point.
 _pt_cache = os.path.join(WORK_ROOT, "pt_refs")
 os.makedirs(_pt_cache, exist_ok=True)
 
@@ -2152,26 +2048,11 @@ def _pt_ref_path(name):
     return os.path.join(_pt_cache, f"{name}.npz")
 
 _t0 = time.time()
-for _spec in tqdm(all_points, desc="PT CCSD(T) refs", dynamic_ncols=True):
-    if os.path.isfile(_pt_ref_path(_spec.name)):
-        continue
-    mol = gto.M(atom=_spec.atom, basis=BASIS,
-                charge=_spec.charge, spin=_spec.spin, verbose=0)
-    dm_pt, _dm_total, _dm_ccsd, E_t, _t1 = _ccsd_t_relaxed(
-        mol, _spec.name)
-    # per-spin pair for the UKS cation points (the UHF (T)-RDM returns the
-    # pair); the patch helper indexes exactly these shapes, and the
-    # electron-count refusal rules out a basis mix-up
-    _require_electron_count(dm_pt, mol, _pt_ref_path(_spec.name))
-    np.savez(
-        _pt_ref_path(_spec.name),
-        E_ccsd_t=np.asarray(E_t),
-        dm=dm_pt,
-        is_unrestricted=np.asarray(mol.spin != 0),
-        t1_diagnostic=np.asarray(_t1),
-        ref_density_method="ccsd(t)",
-        orientation_lock_strength=ORIENTATION_LOCK,
-    )
+_jobs = [refs.path_point_job(_spec, _pt_ref_path(_spec.name), basis=BASIS,
+                             orientation_lock=ORIENTATION_LOCK)
+         for _spec in all_points]
+refs.run_references(_jobs, log_dir=os.path.join(WORK_ROOT, "logs"),
+                    desc="PT CCSD(T) refs")
 TIMINGS["PT CCSD(T) refs"] = time.time() - _t0
 
 _pt_refs = {}
