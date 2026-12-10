@@ -107,6 +107,131 @@ def test_pyscfad_full_converges_on_h2():
     assert jnp.isfinite(result.total_energy)
 
 
+def _count_grid_passes(monkeypatch):
+    """A one-element list that counts the mean field's ``get_veff`` calls; each
+    is one pass over the grid. The wrap is set on the classes that define the
+    method, before the backend binds on its instance the method it finds."""
+    import pyscfad.dft.rks
+    import pyscfad.dft.uks
+
+    passes = [0]
+    for cls in (pyscfad.dft.rks.RKS, pyscfad.dft.uks.UKS):
+        original = vars(cls)["get_veff"]
+
+        def counting(self, *args, _original=original, **kwargs):
+            passes[0] += 1
+            return _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(cls, "get_veff", counting)
+    return passes
+
+
+def _record_kernel_calls(monkeypatch):
+    """One entry per kernel call: the energy and the density of each of its
+    cycles, in the order the loop produced them. The recording callback is
+    chained to any the caller had installed on the mean field."""
+    import pyscfad.scf.hf
+
+    calls = []
+    original = pyscfad.scf.hf.SCF.kernel
+
+    def recording_kernel(self, *args, **kwargs):
+        call = {"energies": [], "densities": []}
+        previous = self.callback
+
+        def cb(envs):
+            call["energies"].append(float(envs["e_tot"]))
+            call["densities"].append(jnp.asarray(envs["dm"]))
+            if callable(previous):
+                previous(envs)
+
+        self.callback = cb
+        out = original(self, *args, **kwargs)
+        calls.append(call)
+        return out
+
+    monkeypatch.setattr(pyscfad.scf.hf.SCF, "kernel", recording_kernel)
+    return calls
+
+
+def _assert_own_last_cycle(result, passes, calls):
+    """One pass before the loop and one per cycle, and the energy and the
+    density of the loop's last cycle."""
+    cycles = int(result.cycles_run)
+    assert passes[0] == cycles + 1, f"{passes[0]} grid passes for {cycles} cycles"
+    last = calls[-1]
+    assert len(last["energies"]) == cycles
+    assert float(result.total_energy) == pytest.approx(last["energies"][-1], abs=1e-12)
+    moved = jnp.max(jnp.abs(jnp.asarray(result.density_matrix) - last["densities"][-1]))
+    assert moved < 1e-12, f"returned density {float(moved):.3e} off the last cycle's"
+
+
+def _make_o_atom():
+    """The O atom in sto-3g (spin 2) with the ``deep`` architecture: UKS."""
+    import xcquinox.pipeline as pipeline
+    from xcquinox.pipeline.config import MoleculeSpec
+
+    spec = MoleculeSpec(
+        name="O", atom="O 0 0 0", basis="sto-3g",
+        charge=0, spin=2, atom_composition=(("O", 1),), grid_level=1,
+    )
+    md = precompute_fixed_density_data(spec, required_keys=("eri",))
+    arch = pipeline.get_architecture("deep")
+    xnet, cnet = pipeline.create_network_pair(arch, seed=0)
+    return AlecGGAModel.from_arch(arch, xnet=xnet, cnet=cnet), md
+
+
+@pytest.mark.parametrize("mode", [SolverMode.FULL, SolverMode.FIXED_J])
+def test_pyscfad_backend_returns_its_own_last_cycle(monkeypatch, mode):
+    """Contract test: pyscfad's kernel ends a converged run with one plain
+    cycle, without DIIS, and returns that cycle's energy and density in place
+    of the loop's. Where the plain iteration is unstable that energy is not
+    the SCF's, so the backend turns the cycle off, in every mode that runs
+    the loop: no pass follows the loop, and the returned energy and density
+    are the last cycle's."""
+    model, data = _make_h2()
+    passes = _count_grid_passes(monkeypatch)
+    calls = _record_kernel_calls(monkeypatch)
+    cfg = SolverConfig(
+        backend=SolverBackend.PYSCFAD, mode=mode,
+        max_cycles=15, conv_tol=1e-6,
+    )
+    result = run_scf(cfg, model, data)
+    assert bool(result.converged) is True
+    _assert_own_last_cycle(result, passes, calls)
+
+
+def test_pyscfad_uks_backend_returns_its_own_last_cycle(monkeypatch):
+    """The same contract for an open shell: the O atom in sto-3g under UKS,
+    with the ``deep`` architecture of the fixed-J test above."""
+    model, md = _make_o_atom()
+    passes = _count_grid_passes(monkeypatch)
+    calls = _record_kernel_calls(monkeypatch)
+    cfg = SolverConfig(
+        backend=SolverBackend.PYSCFAD, mode=SolverMode.FULL,
+        max_cycles=15, conv_tol=1e-6,
+    )
+    result = run_scf(cfg, model, md)
+    assert bool(result.converged) is True
+    _assert_own_last_cycle(result, passes, calls)
+
+
+def test_pyscfad_backend_keeps_the_verdict_of_a_non_converged_run(monkeypatch):
+    """The O atom cut at one cycle: the loop does not converge, no extra
+    cycle runs, and the run reports the loop's verdict with the energy and
+    the density of its one cycle."""
+    model, md = _make_o_atom()
+    passes = _count_grid_passes(monkeypatch)
+    calls = _record_kernel_calls(monkeypatch)
+    cfg = SolverConfig(
+        backend=SolverBackend.PYSCFAD, mode=SolverMode.FULL,
+        max_cycles=1, conv_tol=1e-13,
+    )
+    result = run_scf(cfg, model, md)
+    assert bool(result.converged) is False
+    _assert_own_last_cycle(result, passes, calls)
+
+
 def test_backends_agree_fixed_j_on_h2():
     model, data = _make_h2()
     cfg_m = SolverConfig(
@@ -233,7 +358,7 @@ def test_pyscfad_refuses_dm_dependent_descriptors_under_reassemble(monkeypatch):
     three arrays alone, so there is no channel for the global
     ``sum_g w_g (de/dfeatures)_g . dfeatures_g/dP`` term that any DM-dependent
     descriptor contributes. Returning V_xc without it means the SCF converges a
-    density that does not minimise its own energy.
+    density that does not minimize its own energy.
 
     FROZEN is exempt: the features are constant in P, so the term is identically
     zero and the existing callback is already exact.

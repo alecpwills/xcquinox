@@ -59,7 +59,8 @@ class SolverConfig:
     # byte-identical XLA graph and zero behavior change.
     scf_grad_checkpoint: bool = False
     # DFS (Dick & Fernandez-Serra 2021) tail-weighted SCF-energy loss knobs.
-    # When True, FULL-mode training and eval score a quadratic-weighted window
+    # When True, FULL-mode training together with eval scores a
+    # quadratic-weighted window
     # of the LAST ``scf_loss_tail`` SCF-cycle energies (per-step weight
     # (i/(N-1))**scf_loss_weight_power, rising toward convergence) instead of
     # only the final cycle's energy. This makes the loss penalize a
@@ -98,12 +99,28 @@ class SolverConfig:
     # None -> the XCQUINOX_SEED_CACHE_DIR environment fallback; "scan" with
     # both unset fails loud at supply time.
     seed_cache_dir: str | None = None
+    # Fock degeneracy noise (the executed xc-diff protocol, Dick &
+    # Fernandez-Serra 2021: |N(0,1)| * 1e-5 added to the assembled effective
+    # potential every training SCF cycle, symmetrized). Here: when std > 0,
+    # each RKS/UKS scan cycle on the DIFFERENTIABLE path (never the
+    # forward_only readout) draws n = std*|N(0,1)| of the Fock's shape from
+    # PRNGKey(fock_noise_seed) folded with the cycle counter and adds the
+    # symmetrized perturbation n + n.T between Fock assembly and the
+    # Roothaan diagonalization -- breaking exact degeneracy ties in the
+    # occupied manifold the way the published training did. Default 0.0 ->
+    # off -> byte-identical SCF (the deterministic SYM_BREAK_SHIFT stays).
+    fock_noise_std: float = 0.0
+    fock_noise_seed: int = 0
 
     def __post_init__(self):
         if self.max_cycles < 0:
             raise ValueError(f"max_cycles must be >= 0, got {self.max_cycles}")
         if self.conv_tol <= 0:
             raise ValueError(f"conv_tol must be > 0, got {self.conv_tol}")
+        if self.fock_noise_std < 0:
+            raise ValueError(
+                f"fock_noise_std must be >= 0, got {self.fock_noise_std}"
+            )
         if self.scf_loss_tail < 1:
             raise ValueError(
                 f"scf_loss_tail must be >= 1, got {self.scf_loss_tail}"
@@ -188,11 +205,14 @@ class SolverConfig:
             "orientation_lock_strength": self.orientation_lock_strength,
             "seed_source": self.seed_source,
             "seed_cache_dir": self.seed_cache_dir,
+            "fock_noise_std": self.fock_noise_std,
+            "fock_noise_seed": self.fock_noise_seed,
         }
 
 
 import abc
 from typing import NamedTuple
+import jax
 import jax.numpy as jnp
 
 
@@ -219,6 +239,14 @@ DEGENERACY_REG = 1e-10
 # 3e-5 orientation-lock splitting (the shift must not rival it) and
 # the <= 1e-6 Ha Weyl bound on eigenvalue displacement. Enforced by
 # tests/test_sym_break_shift.py.
+#
+# The shift separates the degenerate shells of the physical orbitals, whose
+# eigenvalues are of order 1. It does not keep the fictitious orbitals of a
+# shape-padded record apart: their Fock diagonal is 1e6, where float64
+# resolves 1.2e-10, and the 1e-6 shift leaves bitwise-equal diagonal values
+# from a pad size of 167 on. eigh_ignoring_tied_pairs (below) covers that
+# case, and the Fock noise of a padded training run is kept off the padded
+# block (solver_manual._fock_noise_physical_block).
 SYM_BREAK_SHIFT = 1e-6
 
 # Golden-ratio constant used by the symmetry-breaking diagonal.
@@ -237,6 +265,72 @@ def _sym_break_diag(nao: int, dtype) -> jnp.ndarray:
     """
     idx = jnp.arange(nao, dtype=dtype)
     return SYM_BREAK_SHIFT * jnp.sin(idx * _GOLDEN_RATIO)
+
+
+def _eigh_tied_pairs_fwd(matrix, nocc):
+    # The attribute lookup at call time is deliberate: a test counts these
+    # calls by patching ``jnp.linalg.eigh``. The primal output is that
+    # call's own object, never a rebuilt tuple: inside a ``lax.scan`` the
+    # primitive returns an ``EighResult`` container, and the forward pass of
+    # a custom_vjp must hand back exactly the structure the decorated
+    # function returns.
+    out = jnp.linalg.eigh(matrix)
+    w, v = out
+    return out, (w, v, nocc)
+
+
+def _eigh_tied_pairs_bwd(residuals, cotangents):
+    w, v, nocc = residuals
+    gw, gv = cotangents
+    M = v.T @ gv
+    delta = w[None, :] - w[:, None]
+    n = w.shape[0]
+    occ = jnp.clip(jnp.asarray(nocc, dtype=w.dtype)
+                   - jnp.arange(n, dtype=w.dtype), 0.0, 1.0)
+    tied = (delta == 0.0) & (occ[:, None] == occ[None, :])
+    F = jnp.where(tied, 0.0, 1.0 / jnp.where(tied, 1.0, delta))
+    out = v @ (F * M) @ v.T + (v * gw) @ v.T
+    return 0.5 * (out + out.T), None
+
+
+@jax.custom_vjp
+def eigh_ignoring_tied_pairs(matrix, nocc):
+    """Eigendecomposition of a real symmetric matrix with tied pairs harmless.
+
+    The forward pass is ``jnp.linalg.eigh(matrix)``. The reverse-mode rule
+    of that primitive is nondegenerate perturbation theory: the eigenvector
+    derivative carries ``1 / (w_j - w_i)`` for every pair of orbitals, which
+    is infinite at a pair of bitwise-equal eigenvalues. There it meets an
+    eigenvector cotangent that is exactly zero (an unoccupied orbital) or
+    cancels analytically (two orbitals of equal occupation), and IEEE
+    arithmetic returns ``0 * inf = NaN`` in every parameter of the model.
+
+    The backward pass is the transpose of that rule with one difference: a
+    pair of exactly equal eigenvalues contributes nothing when both orbitals
+    carry the same occupation ``clip(nocc - i, 0, 1)``. That is the exact
+    derivative, not a repair. The density matrix ``(C * occ) @ C.T`` depends
+    on the spectral projectors, whose derivative has no within-subspace
+    terms; for equal occupations the within-pair terms cancel in pairs, and
+    an unoccupied orbital has no cotangent at all. A tie between orbitals
+    of DIFFERENT occupations, fractional ones included, is left as it is:
+    the density matrix is not differentiable there and the result stays
+    non-finite. Where no exact tie exists the pass agrees with the
+    primitive's own rule to round-off.
+
+    ``nocc`` is an ``int`` by default and a traced 0-d array when the
+    record is shape-padded. The tie test is exact equality: adjacent
+    distinct eigenvalues differ by at least one ulp of their magnitude, so
+    ``1 / delta`` overflows only at an exact zero, and a near-tie has a
+    finite factor that the rule keeps.
+
+    ``SYM_BREAK_SHIFT`` separates the degenerate shells of a molecule. This
+    function is the second guard, for the pairs that shift cannot separate:
+    those of the fictitious orbitals of a padded record.
+    """
+    return jnp.linalg.eigh(matrix)
+
+
+eigh_ignoring_tied_pairs.defvjp(_eigh_tied_pairs_fwd, _eigh_tied_pairs_bwd)
 
 
 class MixerState(NamedTuple):
@@ -415,6 +509,17 @@ class SCFResult:
     converged: jnp.ndarray          # bool scalar
     features_used: jnp.ndarray      # (n_grid, n_features) final cycle features
     energy_trace: jnp.ndarray | None = None  # (max_cycles,) per-cycle energies
+    # ``converged`` reports the criterion of the LAST cycle run. Without the
+    # convergence freeze every cycle advances, so an early dip below the
+    # tolerance says nothing about the final state; the latched OR over the
+    # cycles is kept apart as ``converged_ever`` (equal to ``converged`` under
+    # the freeze, where the state stops advancing once the criterion fires).
+    # Reported by the manual backend; None from the other backends.
+    converged_ever: jnp.ndarray | None = None  # bool scalar
+    # max |D_mixed - D_cur| over the AO matrix (spin channels together) of the
+    # last cycle: the density change the energy criterion does not see. A
+    # reported quantity only, never part of the criterion.
+    dm_residual: jnp.ndarray | None = None     # float scalar
 
 
 def _contract_dm_to_grid(D: jnp.ndarray, ao_deriv: jnp.ndarray) -> tuple[jnp.ndarray, jnp.ndarray]:
@@ -452,6 +557,7 @@ def _reassemble_features(
     dm: jnp.ndarray,
     s_matrix: jnp.ndarray,
     cusp_features: jnp.ndarray | None = None,
+    atom_context_features: jnp.ndarray | None = None,
     n_grid: int | None = None,
     rung35_proj_ao: jnp.ndarray | None = None,
     rung35ms_proj_ao: jnp.ndarray | None = None,
@@ -459,8 +565,16 @@ def _reassemble_features(
     rho: jnp.ndarray | None = None,
     sigma: jnp.ndarray | None = None,
     spin_channel: int | None = None,
+    ao: jnp.ndarray | None = None,
+    ao_lapl: jnp.ndarray | None = None,
 ) -> jnp.ndarray:
     """Recompute descriptor features from the live (dm, S) + cached cusp.
+
+    ``ao`` (the AO values, (n_grid, n_ao)) and ``ao_lapl`` (the AO Laplacian
+    table, ``mol_data['ao_grid_lapl']``) are the constant tables the
+    Laplacian column (``LaplacianDescriptor``) contracts the live matrix
+    with, beside ``ao_grad`` and ``rho``; required when that descriptor is
+    present, unused otherwise.
 
     Used by REASSEMBLE policy. CuspDescriptor features are geometry-only
     (not DM-dependent) so they are passed in as the frozen precompute value.
@@ -481,8 +595,9 @@ def _reassemble_features(
     forms them, so callers should go through it rather than doubling by hand.
     """
     from xcquinox.pipeline.descriptors import (
-        CuspDescriptor, DMStatisticsDescriptor, DMRung35Descriptor,
-        DMRung35MultishellDescriptor, MetaGGAAlphaDescriptor, doubled_spin_dm)
+        AtomContextDescriptor, CuspDescriptor, DMStatisticsDescriptor,
+        DMRung35Descriptor, DMRung35MultishellDescriptor, LaplacianDescriptor,
+        MetaGGAAlphaDescriptor, doubled_spin_dm)
     if not descriptors:
         _ng = cusp_features.shape[0] if cusp_features is not None else (n_grid or 0)
         return jnp.zeros((_ng, 0))
@@ -498,6 +613,13 @@ def _reassemble_features(
                 )
             cols.append(cusp_features)
             n_grid_hint = cusp_features.shape[0]
+        elif isinstance(d, AtomContextDescriptor):
+            if atom_context_features is None:
+                raise ValueError(
+                    "atom_context_features must be provided when descriptors "
+                    "include AtomContextDescriptor"
+                )
+            cols.append(atom_context_features)
         elif isinstance(d, DMStatisticsDescriptor):
             if n_grid_hint is None:
                 raise ValueError(
@@ -527,6 +649,13 @@ def _reassemble_features(
                     "include MetaGGAAlphaDescriptor (the live tau contraction)"
                 )
             cols.append(d.compute_from_dm(ao_grad=ao_grad, rho=rho, sigma=sigma, dm=dm))
+        elif isinstance(d, LaplacianDescriptor):
+            if ao is None or ao_grad is None or ao_lapl is None or rho is None:
+                raise ValueError(
+                    "ao, ao_grad, ao_lapl (mol_data['ao_grid_lapl']) and rho "
+                    "must be provided when descriptors include "
+                    "LaplacianDescriptor (the live density Laplacian)")
+            cols.append(d.compute_from_dm(ao, ao_grad, ao_lapl, rho, dm))
         else:
             raise NotImplementedError(
                 f"_reassemble_features does not yet know how to recompute {type(d).__name__}"
@@ -539,8 +668,10 @@ def make_uks_feature_fns(descriptors: tuple,
                          s_matrix: jnp.ndarray,
                          n_grid: int,
                          cusp_features: jnp.ndarray | None = None,
+                         atom_context_features: jnp.ndarray | None = None,
                          rung35_proj_ao: jnp.ndarray | None = None,
-                         rung35ms_proj_ao: jnp.ndarray | None = None):
+                         rung35ms_proj_ao: jnp.ndarray | None = None,
+                         ao_lapl: jnp.ndarray | None = None):
     """Three closures ``P_ab -> (n_grid, n_features)``: alpha block, beta block,
     total block.
 
@@ -585,12 +716,17 @@ def make_uks_feature_fns(descriptors: tuple,
 
         return _empty, _empty, _empty
 
-    from xcquinox.pipeline.descriptors import MetaGGAAlphaDescriptor
-    # rho / sigma are consumed only by the meta-GGA iso-orbital indicator; the
-    # contraction is skipped for every other architecture, matching the cost of
-    # the pre-existing UKS feature assembly.
-    needs_rho = any(isinstance(d, MetaGGAAlphaDescriptor) for d in descriptors)
+    from xcquinox.pipeline.descriptors import (LaplacianDescriptor,
+                                               MetaGGAAlphaDescriptor)
+    # rho / sigma are consumed only by the meta-GGA iso-orbital indicator and
+    # the Laplacian column; the contraction is skipped for every other
+    # architecture, matching the cost of the pre-existing UKS feature assembly.
+    needs_rho = any(isinstance(d, (MetaGGAAlphaDescriptor, LaplacianDescriptor))
+                    for d in descriptors)
     ao_grad = ao_deriv[1:4]
+    # The AO values, the first slice of the derivative table: the Laplacian
+    # kernel's third constant beside the gradients and ``ao_lapl``.
+    ao_values = ao_deriv[0]
 
     def _rho_sigma(D):
         # The kernel the manual solvers contract with (the total block of
@@ -611,6 +747,7 @@ def make_uks_feature_fns(descriptors: tuple,
             dm=dm,
             s_matrix=s_matrix,
             cusp_features=cusp_features,
+            atom_context_features=atom_context_features,
             n_grid=n_grid,
             rung35_proj_ao=rung35_proj_ao,
             rung35ms_proj_ao=rung35ms_proj_ao,
@@ -618,6 +755,8 @@ def make_uks_feature_fns(descriptors: tuple,
             rho=rho,
             sigma=sigma,
             spin_channel=spin_channel,
+            ao=ao_values,
+            ao_lapl=ao_lapl,
         )
 
     def _features_spin(P_ab, spin_channel):

@@ -124,10 +124,14 @@ import jax
 import jax.numpy as jnp
 
 from xcquinox.pipeline.config import ArchitectureConfig
+from xcquinox.pipeline.gradient_expansion import MU_GE, PBE_BETA, PBE_MU
+from xcquinox.pipeline.metagga import R2SCAN_ETA, alpha_bar_from_alpha
 from xcquinox.utils import pw92c_polarized_scalar
 
-#: Parent functionals an architecture can be anchored to, by rung.
-PARENTS = ("pbe", "scan")
+#: Parent functionals a network can be anchored to by name. ``parent_for_arch``
+#: selects PBE on the GGA rungs and SCAN on the meta-GGA rung; r2SCAN is chosen
+#: only by name.
+PARENTS = ("pbe", "scan", "r2scan")
 
 # --- PBE constants, as libxc defines them ----------------------------------
 # Perdew, Burke, Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996), eqs. 3-8 and 14.
@@ -135,8 +139,8 @@ PARENTS = ("pbe", "scan")
 # relative off it, and the paper's mu = 0.21951 is 2.3e-5 off beta pi^2 / 3,
 # which puts F_x 2.6e-6 relative off libxc at s = 1 (measured).
 PBE_KAPPA = 0.804
-PBE_BETA = 0.06672455060314922
-PBE_MU = PBE_BETA * math.pi ** 2 / 3.0          # 0.2195149727645171
+# PBE_BETA and PBE_MU (beta pi^2 / 3 = 0.2195149727645171) are defined in
+# gradient_expansion.py and imported above.
 PBE_GAMMA = (1.0 - math.log(2.0)) / math.pi ** 2  # 0.031090690869654901
 
 #: libxc's zeta_threshold: ``1 -+ zeta`` is floored here before a fractional
@@ -164,7 +168,14 @@ def _floor_as_libxc(x, threshold):
     a floored channel (its expression is differentiated at the clamped
     density). Below the threshold the function is therefore evaluated at the
     threshold and its derivative there is returned, finite, rather than the
-    zero a plain clamp would give."""
+    zero a plain clamp would give.
+
+    The returned derivative is a SURROGATE: the derivative of the unclamped
+    expression evaluated at the clamped point (libxc's reporting convention),
+    not the derivative of the clamped value, which is zero below the bound.
+    A finite difference of the clamped function therefore does not reproduce
+    it below the threshold: the value is flat there while the surrogate is
+    not."""
     return x + jax.lax.stop_gradient(jnp.maximum(x, threshold) - x)
 
 # --- PW92 on libxc's LDA_C_PW_MOD parameters --------------------------------
@@ -277,7 +288,8 @@ def pbe_fc(rho, sigma, zeta):
 # Sun, Ruzsinszky and Perdew, Phys. Rev. Lett. 115, 036402 (2015), eqs. 2-4
 # and the supplemental material, at the values of libxc 7.0.0 (maple sources
 # named in the module docstring). Exchange: eqs. S6-S13 of the supplement.
-MU_GE = 10.0 / 81.0                    # second-order gradient expansion
+# MU_GE, the second-order gradient expansion 10/81, is defined in
+# gradient_expansion.py and imported above.
 SCAN_K1 = 0.065
 SCAN_H0X = 1.174                       # h_x^0, the exchange ceiling
 SCAN_A1 = 4.9479
@@ -326,12 +338,52 @@ LIBXC_SCAN_TAU_FLOOR = 1e-20
 #: ``tau_unif = _TAU_UNIF_COEF rho^(5/3)`` (``3/10 (3 pi^2)^(2/3)``).
 _TAU_UNIF_COEF = 0.3 * _K_F_COEF ** 2
 
+# --- r2SCAN constants, as libxc defines them -----------------------------------
+# Furness, Kaplan, Ning, Perdew, and Sun, J. Phys. Chem. Lett. 11, 8208 (2020)
+# and its erratum 11, 9248, at the values of libxc 7.0.0 (maple/mgga_exc/
+# mgga_x_r2scan.mpl, mgga_c_r2scan.mpl and the rSCAN files they include; the
+# defaults of src/mgga_x_r2scan.c and src/mgga_c_r2scan.c). h_x^0, k1, a1, MU_GE
+# and every constant of eps_c^0 are SCAN's.
+#: The rSCAN switching-function polynomial for 0 < alpha_bar <= 2.5, c0..c7
+#: (libxc's ``rscan_fx`` / ``rscan_fc`` lists, which carry them reversed).
+R2SCAN_CX = (1.0, -0.667, -0.4445555, -0.663086601049, 1.451297044490,
+             -0.887998041597, 0.234528941479, -0.023185843322)
+R2SCAN_CC = (1.0, -0.64, -0.4352, -1.535685604549, 3.061560252175,
+             -1.915710236206, 0.516884468372, -0.051848879792)
+R2SCAN_C1X = 0.667
+R2SCAN_C2X = 0.8
+R2SCAN_DX = 1.24
+R2SCAN_C1C = 0.64
+R2SCAN_C2C = 1.5
+R2SCAN_DC = 0.7
+#: ``d_p2`` of the gradient-expansion restoring terms (eqs. S10 and S34).
+R2SCAN_DP2 = 0.361
+#: ``C_eta = 20/27 + 5 eta / 3`` (eq. S11).
+R2SCAN_C_ETA = 20.0 / 27.0 + 5.0 * R2SCAN_ETA / 3.0
+#: ``C_2 = -sum_{i=1..8} i ff[9 - i] (1 - h_x^0)`` (eq. S12) as libxc writes it on
+#: its reversed list, i.e. ``-sum_{i=1..8} i c_{i-1} (1 - h_x^0)``; the
+#: coefficients sum to zero to rounding, so this equals the paper's
+#: ``-sum_i i c_i (1 - h_x^0)`` to that rounding.
+R2SCAN_C2 = -sum(i * R2SCAN_CX[i - 1] for i in range(1, 9)) * (1.0 - SCAN_H0X)
+#: ``Delta f_c2 = sum_{i=1..7} i c_i`` of the correlation polynomial (eq. S27).
+R2SCAN_DFC2 = sum(i * R2SCAN_CC[i] for i in range(1, 8))
+#: libxc's density threshold for MGGA_X_R2SCAN is 1e-11 (the info struct), with
+#: ``sigma_threshold = dens_threshold^(4/3)`` floored at its square; MGGA_C_R2SCAN
+#: carries SCAN's 1e-15. tau is floored at 1e-20 for both.
+LIBXC_R2SCAN_X_DENS_THRESHOLD = 1e-11
+LIBXC_R2SCAN_X_SIGMA_FLOOR = LIBXC_R2SCAN_X_DENS_THRESHOLD ** (8.0 / 3.0)
+
 
 def _clip_as_libxc(x, lo=None, hi=None):
     """``x`` held to ``[lo, hi]`` in value with the derivative taken at the
     clipped point and passed through unscaled (:func:`_floor_as_libxc` with
     an upper bound as well), which is how libxc reports its potentials for a
-    sanitized input."""
+    sanitized input.
+
+    As there, the returned derivative is a SURROGATE: the derivative of the
+    unclamped expression at the clipped point, not the derivative of the
+    clipped value, which is zero outside ``[lo, hi]``. A finite difference of
+    the clipped function does not reproduce it below ``lo`` or above ``hi``."""
     y = x
     if lo is not None:
         y = jnp.maximum(y, lo)
@@ -446,19 +498,31 @@ def scan_fx(rho, sigma, alpha):
     stored rows. Accepts any broadcastable leading shape (elementwise), as
     ``pbe_fx`` does.
     """
+    p, alpha_f = _mgga_x_inputs(rho, sigma, alpha, LIBXC_SCAN_DENS_THRESHOLD,
+                                LIBXC_SCAN_SIGMA_FLOOR)
+    return _scan_fx_core(p, alpha_f)
+
+
+def _mgga_x_inputs(rho, sigma, alpha, dens_threshold, sigma_floor):
+    """``(p, alpha_f)`` of an exchange row at libxc's sanitized inputs: the
+    density floored at the functional's ``dens_threshold``, tau at
+    :data:`LIBXC_SCAN_TAU_FLOOR`, sigma at ``sigma_floor`` and capped at the
+    Fermi-hole bound ``8 rho tau`` (work_mgga_inc.c), then ``p = s^2`` and the
+    raw indicator re-derived at those inputs (:func:`_sanitized_indicator`).
+    Shared by the SCAN and r2SCAN exchange, which differ only in the
+    thresholds."""
     rho = jnp.asarray(rho)
     sigma = jnp.asarray(sigma)
     alpha = jnp.asarray(alpha)
     tau = _row_tau(rho, sigma, alpha)
-    rho_f = _floor_as_libxc(rho, LIBXC_SCAN_DENS_THRESHOLD)
+    rho_f = _floor_as_libxc(rho, dens_threshold)
     tau_f = _clip_as_libxc(tau, lo=LIBXC_SCAN_TAU_FLOOR)
-    sigma_f = _clip_as_libxc(sigma, lo=LIBXC_SCAN_SIGMA_FLOOR,
-                             hi=8.0 * rho_f * tau_f)
+    sigma_f = _clip_as_libxc(sigma, lo=sigma_floor, hi=8.0 * rho_f * tau_f)
     k_f2 = _K_F_COEF ** 2 * rho_f ** (2.0 / 3.0)
     p = sigma_f / (4.0 * k_f2 * rho_f ** 2)
     alpha_f = _sanitized_indicator(alpha, rho, sigma, rho_f, sigma_f, tau,
                                    tau_f, 0.3 * k_f2 * rho_f)
-    return _scan_fx_core(p, alpha_f)
+    return p, alpha_f
 
 
 def scan_fc(rho, sigma, zeta, alpha):
@@ -509,6 +573,40 @@ def scan_fc(rho, sigma, zeta, alpha):
     5.6e-9) and 6.2e-9 on the stored rows. Accepts any broadcastable
     leading shape, as ``pbe_fc``.
     """
+    c = _mgga_c_inputs(rho, sigma, zeta, alpha)
+    # The indicator on SCAN's polarized tau_unif: the row's, re-derived at
+    # the sanitized inputs, divided by d_s(zeta).
+    alpha_f = c["alpha_f"] / c["d_s"]
+    rs, phi, p, t2 = c["rs"], c["phi"], c["p"], c["t2"]
+    eps_lsda1 = _pw92_mod_eps(rs, c["zeta_f"], c["opz"], c["omz"])
+    # eps_c^1: eqs. S17-S20 of the supplement at libxc's beta(rs) and gamma.
+    beta = SCAN_BETA_A * (1.0 + SCAN_BETA_B * rs) / (1.0 + SCAN_BETA_C * rs)
+    gphi3 = SCAN_GAMMA * phi ** 3
+    w1 = jnp.expm1(-eps_lsda1 / gphi3)
+    a_coef = beta / (SCAN_GAMMA * w1)
+    g1 = (1.0 + 4.0 * a_coef * t2) ** (-0.25)
+    h1 = gphi3 * jnp.log1p(w1 * (1.0 - g1))
+    eps1 = eps_lsda1 + h1
+    eps0 = _scan_eps_c0(rs, p, c["d_x"], c["zeta_f"])
+    fc = _scan_switch(alpha_f, SCAN_C1C, SCAN_C2C, SCAN_DC)
+    eps_scan = eps1 + fc * (eps0 - eps1)
+    return eps_scan / c["eps_base"]
+
+
+def _mgga_c_inputs(rho, sigma, zeta, alpha):
+    """The quantities a SCAN-family correlation reads from a total-density
+    row, at libxc's per-channel sanitized inputs under the proportional split
+    of the row's total quantities: each spin density floored at
+    :data:`LIBXC_SCAN_DENS_THRESHOLD`, each channel's tau floored, each
+    diagonal gradient invariant floored and then capped at the channel's
+    Fermi-hole bound, and sigma_ab held inside the mean of the two capped
+    diagonals (work_mgga_inc.c, the polarized branch). Returns a dict with
+    ``rs``, ``zeta_f``, ``opz``, ``omz``, ``phi``, ``d_x``, ``d_s``, ``p``
+    (``s^2``), ``t2`` (PBE's ``t^2``), ``alpha_f`` (the raw TOTAL-density
+    indicator re-derived at the sanitized inputs, without ``d_s``) and
+    ``eps_base`` (the model's polarized PW92 baseline at the row's own
+    ``(rho, zeta)``). Shared by ``scan_fc`` and ``r2scan_fc``, whose libxc
+    density thresholds agree (1e-15)."""
     rho = jnp.asarray(rho)
     sigma = jnp.asarray(sigma)
     alpha = jnp.asarray(alpha)
@@ -516,11 +614,6 @@ def scan_fc(rho, sigma, zeta, alpha):
     half = 0.5 * (1.0 + zeta_c)
     omhalf = 1.0 - half
     tau = _row_tau(rho, sigma, alpha)
-    # libxc's per-channel sanitation under the proportional split of the
-    # row's total quantities: each spin density floored, each channel's tau
-    # floored, each diagonal gradient invariant floored and then capped at
-    # the channel's Fermi-hole bound, and sigma_ab held inside the mean of
-    # the two capped diagonals (work_mgga_inc.c, the polarized branch).
     rho_a = _floor_as_libxc(rho * half, LIBXC_SCAN_DENS_THRESHOLD)
     rho_b = _floor_as_libxc(rho * omhalf, LIBXC_SCAN_DENS_THRESHOLD)
     tau_a = _clip_as_libxc(tau * half, lo=LIBXC_SCAN_TAU_FLOOR)
@@ -541,38 +634,149 @@ def scan_fc(rho, sigma, zeta, alpha):
     opz = jnp.maximum(2.0 * rho_a / rho_f, ZETA_FLOOR)
     omz = jnp.maximum(2.0 * rho_b / rho_f, ZETA_FLOOR)
     phi = 0.5 * (opz ** (2.0 / 3.0) + omz ** (2.0 / 3.0))
-    d_x = 0.5 * (opz ** (4.0 / 3.0) + omz ** (4.0 / 3.0))
-    d_s = 0.5 * (opz ** (5.0 / 3.0) + omz ** (5.0 / 3.0))
-    eps_lsda1 = _pw92_mod_eps(rs, zeta_f, opz, omz)
     k_f2 = _K_F_COEF ** 2 * rho_f ** (2.0 / 3.0)
     k_f = jnp.sqrt(k_f2)
     p = sigma_f / (4.0 * k_f2 * rho_f ** 2)                 # s^2
-    # The indicator on SCAN's polarized tau_unif: the row's, re-derived at
-    # the sanitized inputs, divided by d_s(zeta).
-    alpha_f = _sanitized_indicator(alpha, rho, sigma, rho_f, sigma_f, tau,
-                                   tau_f, 0.3 * k_f2 * rho_f) / d_s
     # t^2 = sigma / (2 phi k_s rho)^2 with k_s^2 = 4 k_F / pi (PBE eq. 4).
     ks2 = 4.0 * k_f / math.pi
-    t2 = p * k_f2 / (phi ** 2 * ks2)
-    # eps_c^1: eqs. S17-S20 of the supplement at libxc's beta(rs) and gamma.
-    beta = SCAN_BETA_A * (1.0 + SCAN_BETA_B * rs) / (1.0 + SCAN_BETA_C * rs)
-    gphi3 = SCAN_GAMMA * phi ** 3
-    w1 = jnp.expm1(-eps_lsda1 / gphi3)
-    a_coef = beta / (SCAN_GAMMA * w1)
-    g1 = (1.0 + 4.0 * a_coef * t2) ** (-0.25)
-    h1 = gphi3 * jnp.log1p(w1 * (1.0 - g1))
-    eps1 = eps_lsda1 + h1
-    # eps_c^0: eqs. S21-S29.
-    eps_lda0 = -SCAN_B1C / (1.0 + SCAN_B2C * jnp.sqrt(rs) + SCAN_B3C * rs)
+    return {
+        "rs": rs, "zeta_f": zeta_f, "opz": opz, "omz": omz, "phi": phi,
+        "d_x": 0.5 * (opz ** (4.0 / 3.0) + omz ** (4.0 / 3.0)),
+        "d_s": 0.5 * (opz ** (5.0 / 3.0) + omz ** (5.0 / 3.0)),
+        "p": p, "t2": p * k_f2 / (phi ** 2 * ks2),
+        "alpha_f": _sanitized_indicator(alpha, rho, sigma, rho_f, sigma_f, tau,
+                                        tau_f, 0.3 * k_f2 * rho_f),
+        "eps_base": pw92c_polarized_scalar(rho * half, rho * omhalf),
+    }
+
+
+def _scan_eclda0(rs):
+    """SCAN's ``eps_c^LDA0(rs) = -b1c / (1 + b2c rs^(1/2) + b3c rs)``
+    (libxc ``scan_eclda0``)."""
+    return -SCAN_B1C / (1.0 + SCAN_B2C * jnp.sqrt(rs) + SCAN_B3C * rs)
+
+
+def _scan_g_c(d_x, zeta_f):
+    """SCAN's ``G_c(zeta) = [1 - 2.363 (d_x(zeta) - 1)] (1 - zeta^12)``
+    (libxc ``scan_Gc``: ``(2^(1/3) - 1) f_zeta(z) = d_x - 1``)."""
+    return (1.0 - SCAN_G_CNST * (d_x - 1.0)) * (1.0 - zeta_f ** 12)
+
+
+def _scan_eps_c0(rs, p, d_x, zeta_f):
+    """SCAN's ``eps_c^0 = (eps_c^LDA0 + H_0) G_c(zeta)`` with
+    ``H_0 = b1c ln[1 + w0 (1 - g_inf(s))]`` (eqs. S21-S29; libxc ``scan_e0``),
+    which r2SCAN uses unchanged (mgga_c_r2scan.mpl: ``r2scan_ec0 = scan_e0``)."""
+    eps_lda0 = _scan_eclda0(rs)
     w0 = jnp.expm1(-eps_lda0 / SCAN_B1C)
     g_inf = (1.0 + 4.0 * SCAN_CHI_INF * p) ** (-0.25)
     h0 = SCAN_B1C * jnp.log1p(w0 * (1.0 - g_inf))
-    g_c = (1.0 - SCAN_G_CNST * (d_x - 1.0)) * (1.0 - zeta_f ** 12)
-    eps0 = (eps_lda0 + h0) * g_c
-    fc = _scan_switch(alpha_f, SCAN_C1C, SCAN_C2C, SCAN_DC)
-    eps_scan = eps1 + fc * (eps0 - eps1)
-    eps_base = pw92c_polarized_scalar(rho * half, rho * omhalf)
-    return eps_scan / eps_base
+    return (eps_lda0 + h0) * _scan_g_c(d_x, zeta_f)
+
+
+# --- r2SCAN ------------------------------------------------------------------
+
+def _r2scan_switch(alpha_bar, coeffs, c1, c2, d):
+    """r2SCAN's interpolation ``f(alpha_bar)`` as libxc evaluates it
+    (``r2scan_f_alpha``): ``exp(-c1 a / (1 - a))`` for ``a <= 0``, the rSCAN
+    polynomial ``sum_i c_i a^i`` for ``0 < a <= 2.5``, and
+    ``-d exp(c2 / (1 - a))`` above. Each branch is evaluated on an argument held
+    inside its own domain (libxc's ``m_min`` / ``m_max``), so every branch and
+    its derivative are finite for every real argument. The argument is
+    selected with ``where`` on the branch's own predicate rather than with
+    ``jnp.minimum`` / ``jnp.maximum``: at a tie (``alpha_bar = 0`` exactly,
+    which every one-orbital row reaches) a min/max returns the balanced
+    derivative 1/2 in JAX, halving the potential there, while the selected
+    branch must carry the unit derivative libxc reports.
+
+    At ``alpha_bar = 2.5`` the polynomial and the exponential do not join
+    exactly: the exchange factor jumps by 5.9e-11 relative across the branch
+    point at s = 0 (measured over rs in [0.02, 20]), so a value exactly there
+    can differ from libxc's by that jump when libxc's recomputed indicator
+    rounds to the other side. The slopes of the two branches differ there as
+    well, so the potential within about one ulp of the branch point can differ
+    from libxc's by 3.1e-9 relative in exchange and 8.4e-10 in correlation
+    (measured at rs = 0.05, s = 3). Everywhere off that point the two agree to
+    rounding."""
+    a_neg = jnp.where(alpha_bar <= 0.0, alpha_bar, 0.0)
+    neg = jnp.exp(-c1 * a_neg / (1.0 - a_neg))
+    a_mid = jnp.where(alpha_bar <= 2.5, alpha_bar, 2.5)
+    poly = coeffs[-1]
+    for coeff in coeffs[-2::-1]:
+        poly = poly * a_mid + coeff
+    a_hi = jnp.where(alpha_bar > 2.5, alpha_bar, 2.5)
+    high = -d * jnp.exp(c2 / (1.0 - a_hi))
+    return jnp.where(alpha_bar <= 0.0, neg,
+                     jnp.where(alpha_bar <= 2.5, poly, high))
+
+
+def r2scan_fx(rho, sigma, alpha):
+    """r2SCAN exchange enhancement factor at libxc's constants
+    (``MGGA_X_R2SCAN``; Furness et al. 2020, eqs. S6-S12), on :func:`scan_fx`'s
+    conventions: ONE spin channel posed on its doubled density, with ``alpha``
+    the RAW indicator of that channel on the repository's definition.
+
+    ``F_x = [h_x^1(x) + f(alpha_bar) (h_x^0 - h_x^1(x))] g_x(s)`` with
+    ``x = (C_eta C_2 exp(-p^2 / d_p2^4) + mu_GE) p``, ``h_x^1`` SCAN's, and the
+    regularized indicator ``alpha_bar = alpha / (1 + (5/3) eta p)``
+    (``metagga.alpha_bar_from_alpha``) taken at libxc's sanitized inputs
+    (:func:`_mgga_x_inputs`, at r2SCAN's exchange density threshold 1e-11)."""
+    p, alpha_f = _mgga_x_inputs(rho, sigma, alpha, LIBXC_R2SCAN_X_DENS_THRESHOLD,
+                                LIBXC_R2SCAN_X_SIGMA_FLOOR)
+    alpha_bar = alpha_bar_from_alpha(alpha_f, p, R2SCAN_ETA)
+    x = (R2SCAN_C_ETA * R2SCAN_C2 * jnp.exp(-p * p / R2SCAN_DP2 ** 4) + MU_GE) * p
+    h1x = 1.0 + SCAN_K1 - SCAN_K1 * SCAN_K1 / (SCAN_K1 + x)
+    fx = _r2scan_switch(alpha_bar, R2SCAN_CX, R2SCAN_C1X, R2SCAN_C2X, R2SCAN_DX)
+    p_g = jnp.where(p > 1e-100, p, 1e-100)
+    gx = 1.0 - jnp.exp(-SCAN_A1 / p_g ** 0.25)
+    return (h1x + fx * (SCAN_H0X - h1x)) * gx
+
+
+def r2scan_fc(rho, sigma, zeta, alpha):
+    """r2SCAN correlation enhancement factor relative to the model's baseline
+    (``MGGA_C_R2SCAN``; Furness et al. 2020, eqs. S24-S34), on :func:`scan_fc`'s
+    conventions: the TOTAL density, its gradient invariant, the row's spin
+    polarization, and the raw total-density indicator WITHOUT the spin factor.
+
+    ``eps_c = eps_c^1 + f_c(alpha_bar) (eps_c^0 - eps_c^1)``:
+    ``alpha_bar = alpha / (d_s(zeta) + (5/3) eta p)`` (libxc's
+    ``(t_total - x_t^2/8) / (K t_total(z, 1, 1) + eta x_t^2/8)`` on these
+    conventions); ``eps_c^0`` is SCAN's (:func:`_scan_eps_c0`);
+    ``eps_c^1 = eps_c^PW92mod + gamma phi^3 ln[1 + w1 (1 - g)]`` with
+    ``g = [1 + 4 (y - dy)]^(-1/4)``, ``y = beta(rs) t^2 / (gamma w1)`` and the
+    gradient-expansion restoring term
+    ``dy = Delta f_c2 / (27 gamma d_s phi^3 w1) [20 rs (d eps_LSDA0 / d rs -
+    d eps_LSDA1 / d rs) - 45 eta (eps_LSDA0 - eps_LSDA1)] p exp(-p^2 / d_p2^4)``
+    (eq. S34), ``eps_LSDA0 = eps_c^LDA0 G_c`` and ``eps_LSDA1 = eps_c^PW92mod``.
+    The rs-derivative of ``eps_LSDA1`` is taken by forward-mode differentiation
+    of the same elementwise function, so derivatives of the whole stay exact."""
+    c = _mgga_c_inputs(rho, sigma, zeta, alpha)
+    rs, phi, p, t2 = c["rs"], c["phi"], c["p"], c["t2"]
+    zeta_f, opz, omz, d_s = c["zeta_f"], c["opz"], c["omz"], c["d_s"]
+    alpha_bar = c["alpha_f"] / (d_s + (5.0 / 3.0) * R2SCAN_ETA * p)
+
+    def eps_lsda1_of(r):
+        return _pw92_mod_eps(r, zeta_f, opz, omz)
+
+    eps_lsda1, deps_lsda1 = jax.jvp(eps_lsda1_of, (rs,), (jnp.ones_like(rs),))
+    g_c = _scan_g_c(c["d_x"], zeta_f)
+    eps_lsda0 = _scan_eclda0(rs) * g_c
+    # d eps_c^LDA0 / d rs = b1c (b2c / (2 sqrt(rs)) + b3c) / D^2
+    den0 = 1.0 + SCAN_B2C * jnp.sqrt(rs) + SCAN_B3C * rs
+    deps_lsda0 = (SCAN_B1C * (0.5 * SCAN_B2C / jnp.sqrt(rs) + SCAN_B3C)
+                  / den0 ** 2) * g_c
+    beta = SCAN_BETA_A * (1.0 + SCAN_BETA_B * rs) / (1.0 + SCAN_BETA_C * rs)
+    phi3 = phi ** 3
+    w1 = jnp.expm1(-eps_lsda1 / (SCAN_GAMMA * phi3))
+    y = beta * t2 / (SCAN_GAMMA * w1)
+    dy = (R2SCAN_DFC2 / (27.0 * SCAN_GAMMA * d_s * phi3 * w1)
+          * (20.0 * rs * (deps_lsda0 - deps_lsda1)
+             - 45.0 * R2SCAN_ETA * (eps_lsda0 - eps_lsda1))
+          * p * jnp.exp(-p * p / R2SCAN_DP2 ** 4))
+    g = (1.0 + 4.0 * (y - dy)) ** (-0.25)
+    eps1 = eps_lsda1 + SCAN_GAMMA * phi3 * jnp.log1p(w1 * (1.0 - g))
+    eps0 = _scan_eps_c0(rs, p, c["d_x"], zeta_f)
+    fc = _r2scan_switch(alpha_bar, R2SCAN_CC, R2SCAN_C1C, R2SCAN_C2C, R2SCAN_DC)
+    return (eps1 + fc * (eps0 - eps1)) / c["eps_base"]
 
 
 # --- dispatch ----------------------------------------------------------------
@@ -587,20 +791,23 @@ def _check_parent(parent: str) -> None:
 def _require_indicator(where: str, alpha) -> None:
     if alpha is None:
         raise ValueError(
-            f"{where}: the SCAN parent reads the raw iso-orbital indicator "
+            f"{where}: a meta-GGA parent reads the raw iso-orbital indicator "
             "and none was given (alpha=None); a meta-GGA row carries it at "
             "metagga_alpha_index, and networks._raw_indicator recovers the "
             "raw value from the stored column")
 
 
 def parent_fx(parent: str, rho, sigma, alpha=None):
-    """``F_x`` of the named parent (``"pbe"`` | ``"scan"``) on a doubled spin
-    channel; ``alpha`` is the raw iso-orbital indicator the SCAN parent
-    requires (``ValueError`` when it is missing) and PBE ignores."""
+    """``F_x`` of the named parent (``"pbe"`` | ``"scan"`` | ``"r2scan"``) on a
+    doubled spin channel; ``alpha`` is the raw iso-orbital indicator the
+    meta-GGA parents require (``ValueError`` when it is missing) and PBE
+    ignores."""
     _check_parent(parent)
     if parent == "pbe":
         return pbe_fx(rho, sigma)
-    _require_indicator("parent_fx('scan')", alpha)
+    _require_indicator(f"parent_fx({parent!r})", alpha)
+    if parent == "r2scan":
+        return r2scan_fx(rho, sigma, alpha)
     return scan_fx(rho, sigma, alpha)
 
 
@@ -610,7 +817,9 @@ def parent_fc(parent: str, rho, sigma, zeta, alpha=None):
     _check_parent(parent)
     if parent == "pbe":
         return pbe_fc(rho, sigma, zeta)
-    _require_indicator("parent_fc('scan')", alpha)
+    _require_indicator(f"parent_fc({parent!r})", alpha)
+    if parent == "r2scan":
+        return r2scan_fc(rho, sigma, zeta, alpha)
     return scan_fc(rho, sigma, zeta, alpha)
 
 

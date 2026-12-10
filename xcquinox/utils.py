@@ -16,7 +16,7 @@ def pad_array(arr, max_arr, shape=None, device=jax.devices('cpu')[0]):
     :type arr: jax.Array
     :param max_arr: The array whose size is to be emulated, or an empty value if manually specifying `shape`
     :type max_arr: jax.Array
-    :param shape: The array shape you want to pad to, if known a priori, defaults to None
+    :param shape: The array shape to pad to, if known a priori; defaults to None
     :type shape: tuple of ints, optional
     :param device: Where to place the padded arrays, defaults to jax.devices('cpu')[0]
     :type device: jax.Device, optional
@@ -743,7 +743,7 @@ def pw92c_unpolarized(rho):
 def pw92c_unpolarized_scalar(rho):
     """Scalar version of the pw92c_unpolarized function.
 
-    S: I needed this for some concrete cases of the derivatives training.
+    S: added for concrete cases of the derivatives training.
     """
     # Ensure rho is a jax.numpy array
     rho = jnp.asarray(rho)
@@ -822,7 +822,12 @@ def pw92c_polarized_scalar(rho_alpha, rho_beta):
     # the reverse-mode gradient finite at vanishing density.
     ok = rho_sum > 1e-100
     rho_tot = jnp.where(ok, rho_sum, 1.0)
-    zeta = jnp.clip(jnp.where(ok, rho_alpha - rho_beta, 0.0) / rho_tot, -1.0, 1.0)
+    # held in [-1, 1] with a where, not jnp.clip: clip is a min/max pair whose JAX
+    # derivative at an exact tie (a channel with no density, zeta = +-1) is the
+    # balanced 1/2, which would halve the derivative with respect to the empty
+    # channel's density; the value is unchanged.
+    zeta = jnp.where(ok, rho_alpha - rho_beta, 0.0) / rho_tot
+    zeta = jnp.where(zeta > 1.0, 1.0, jnp.where(zeta < -1.0, -1.0, zeta))
     rs = (3 / (4 * jnp.pi * rho_tot)) ** (1 / 3)
 
     def _G(k):
