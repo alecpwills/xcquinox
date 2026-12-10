@@ -24,7 +24,9 @@ jobs:
         # The declared minimum is 3.12, the floor numpy 2.5 and scipy 1.18 carry (pyscfad
         # 0.3.4 and jax 0.10.2 admit 3.11, where no numpy 2.5 exists); tools/test_packaging.py
         # holds it equal to the lowest version run here and to what the installed stack requires.
-        python-version: ["3.12", "3.13"]
+        # One leg alone: the parity stack (requirements.txt, the cluster environment, and the
+        # workstation) runs on 3.12, and no later interpreter is a target.
+        python-version: ["3.12"]
 
     steps:
       - uses: actions/checkout@v4
