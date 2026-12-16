@@ -1155,7 +1155,9 @@ modules; the make_rdm1 call includes the HF occupancy, and the UHF variant
 returns the spin pair).
 The records are made by `notebooks/registry_pt_refs.py`: one child process
 per solved species, as many at a time as the node has shares of eight
-cores, each record written to a temporary file and moved into place.
+cores and its memory admits (an open-shell species holds whole arrays in
+PySCF's (T) modules that no budget limits), each record written to a
+temporary file and moved into place.
 The npz mechanism is the package's own: `MoleculeSpec.external_data_path`
 whitelists `dm_target` / `rho_ref_grid` onto the record, and the density
 channel trains the model's *self-consistent* density against them at the
@@ -1315,8 +1317,8 @@ print(f"atom anchors (Chakravorty): {ATOM_ANCHORS}")
 
 # The references are made by notebooks/registry_pt_refs.py: the solve the
 # cells ran, moved there unchanged, run by one child per solved species --
-# as many at a time as the node has shares of eight cores, each record
-# written to a temporary file and moved into place.
+# as many at a time as the node has shares of eight cores and its memory
+# admits, each record written to a temporary file and moved into place.
 _notebooks = str(Path(xcquinox.__file__).resolve().parents[1] / "notebooks")
 if _notebooks not in sys.path:
     sys.path.insert(0, _notebooks)

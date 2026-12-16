@@ -35,12 +35,11 @@
 #
 # The CCSD(T) references (the 16 corpus species, the 12 path points, and the
 # 23 validation species) are made by notebooks/registry_pt_refs.py: one child
-# process per solved species, as many at a time as the node has shares of 8
-# cores (12 on 96 cores), each with 8 threads and a scratch directory of its
-# own under the work root (elsewhere if PYSCF_TMPDIR is set), each record
-# written to a temporary file and moved into place. A species whose record
-# exists is skipped; the energy-only records are written by the notebook
-# itself.
+# process per solved species, 12 at a time on 96 cores, each admitted by the
+# memory it needs. An open-shell species holds whole arrays in PySCF's (T)
+# modules that no budget limits (n2ohts needs about 166 GiB), and a child the
+# kernel killed beside others runs once more, alone. A species whose record
+# exists is skipped; the energy-only records are written by the notebook.
 #
 # Shell discipline: no `set -e` (conda activation can return non-zero on
 # success); activation verified by its effect; explicit exit code.
