@@ -70,9 +70,11 @@ sys.exit(code)
 # ones in the shapes the solve passes. einsum is replaced by a routine that
 # returns an array of ones in the shape of the output, so that every
 # allocation of the real call is made and no contraction is computed. The
-# process is filled to the PySCF budget first, the most anything else in a
-# solve may hold when the calls run. Arguments: nocca noccb nvira nvirb
-# function budget_mb.
+# process is filled to a stated level first; what is read is its rise, which
+# is the same at 512 MB and at the PySCF budget (677 MB for O2 in
+# 6-311g(d,p) at both), and a hosted runner of 7 GB cannot hold the budget
+# beside the rest of the suite. Arguments: nocca noccb nvira nvirb
+# function fill_mb.
 REPLAY = '''
 import sys, types
 import numpy as np
@@ -80,7 +82,7 @@ from pyscf import lib
 from pyscf.cc import uccsd_t_lambda, uccsd_t_rdm
 
 nocca, noccb, nvira, nvirb = (int(value) for value in sys.argv[1:5])
-function, budget = sys.argv[5], float(sys.argv[6])
+function, fill = sys.argv[5], float(sys.argv[6])
 
 
 def shaped(subscripts, *operands):
@@ -135,7 +137,7 @@ eris = types.SimpleNamespace(
     OVOO=ones(noccb, nvirb, noccb, noccb), OVOV=ones(noccb, nvirb, noccb, nvirb),
     ovOO=ones(nocca, nvira, noccb, noccb), OVoo=ones(noccb, nvirb, nocca, nocca),
     ovOV=ones(nocca, nvira, noccb, nvirb))
-filler = np.ones(max(0, int((budget - resident("VmRSS")) * 2**20 / 8)))
+filler = np.ones(max(0, int((fill - resident("VmRSS")) * 2**20 / 8)))
 before = resident("VmRSS")
 if function == "lambda":
     uccsd_t_lambda.make_intermediates(None, t1, t2, eris)
@@ -287,19 +289,20 @@ def _failed_check(dm, mol, cache_path):
     raise AssertionError("a check after the solve")
 
 
-def _rise_is_within(script, counts, budget, need):
-    """Both calls replayed in a child process filled to the budget first:
-    its resident memory stays within ``need``."""
+def _rise_is_within(script, counts, budget, fill, need):
+    """Both calls replayed in a child process filled to ``fill`` megabytes
+    first: the budget plus the rise of the call stays within ``need``."""
     for function in ("lambda", "rdm1"):
         run = subprocess.run(
-            [sys.executable, str(script), *counts, function, str(budget)],
+            [sys.executable, str(script), *counts, function, str(fill)],
             capture_output=True, text=True, timeout=600, check=False)
         assert run.returncode == 0, run.stderr[-2000:]
         found = re.search(r"before (\d+) MB peak ([0-9.]+)", run.stdout)
         assert found is not None, run.stdout
-        # the process holds the whole budget when the call begins
-        assert int(found.group(1)) >= budget - 2, run.stdout
-        assert float(found.group(2)) <= need, (function, run.stdout, need)
+        # the process holds the fill when the call begins
+        assert int(found.group(1)) >= fill - 2, run.stdout
+        rise = float(found.group(2)) - int(found.group(1))
+        assert budget + rise <= need, (function, run.stdout, need)
 
 
 def test_the_stated_need_covers_the_rise_of_the_open_shell_calls(tmp_path):
@@ -308,6 +311,7 @@ def test_the_stated_need_covers_the_rise_of_the_open_shell_calls(tmp_path):
     script = tmp_path / "replay.py"
     script.write_text(REPLAY)
     budget = math.ceil(float(gto.M().max_memory) * 1e6 / 2**20)
+    fill = 512
     # O2, through its job: the need the queue states for a system
     job = refs.path_point_job(
         pipeline.MoleculeSpec(
@@ -320,13 +324,13 @@ def test_the_stated_need_covers_the_rise_of_the_open_shell_calls(tmp_path):
     nocca, noccb = (mol.nelectron + mol.spin) // 2, (mol.nelectron - mol.spin) // 2
     _rise_is_within(script, [str(count) for count in
                              (nocca, noccb, mol.nao - nocca, mol.nao - noccb)],
-                    budget, need)
+                    budget, fill, need)
     # a shape with more beta than alpha electrons, where the aaa term is not
     # the largest of the bound: the bound over the budget
     counts = (6, 7, 24, 25)
     bound = refs._open_shell_bound_mb(*counts)
     assert bound > 7 * counts[0]**3 * counts[2]**3 * 8 / 2**20
-    _rise_is_within(script, [str(count) for count in counts], budget,
+    _rise_is_within(script, [str(count) for count in counts], budget, fill,
                     math.ceil(budget + bound))
     # a closed-shell system needs the budget alone
     nitrogen = refs.path_point_job(
