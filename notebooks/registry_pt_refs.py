@@ -1,34 +1,25 @@
-"""CCSD(T) reference records of the registry proton-transfer notebooks, each
-solved by a child process of its own.
+"""CCSD(T) reference records of the registry proton-transfer notebooks, one
+child process per system.
 
-The notebooks make three sets of references: the density references of the
-corpus species, the frozen densities of the proton-transfer path points, and
-the density references of the validation species. Each was computed inside
-the notebook kernel, one system at a time at the job's eight threads, which
-left most of a 96-core node idle through the longest systems.
-
-:func:`ccsd_t_relaxed` is the solve the cells ran, moved without change.
-:func:`compute` makes the record of one system in the calling process.
-:func:`run_references` hands the systems to child processes: as many at a
-time as the node has shares of ``PYSCF_POOL_THREADS_MAX`` cores, each pinned
-to its share with the thread pools sized to it. A record is written to a
-temporary file and moved into place, so a record on disk is whole and one cut
-short by the wall-clock limit is absent. A system whose record exists is not
-computed again; after a child fails no further one starts.
-
-Each run keeps the scratch of its children in a directory of its own, under a
-directory this module owns, and holds a lock beside it while its children
-run. Two runs on one work root (the two prongs' train stages retry the same
-species) therefore leave each other alone, and the scratch of a run that was
-killed at the wall is removed by the next run.
+:func:`ccsd_t_relaxed` is the solve; :func:`compute` makes the record of one
+system in the calling process; :func:`run_references` hands the systems to
+children, each pinned to a share of the cores and admitted by the memory it
+needs (:func:`memory_need_mb`). A record is written whole or not at all, and
+a system whose record exists is not computed again. After a child fails no
+further one starts, except that a child the kernel killed while others ran
+beside it runs once more, alone. The scratch of a run sits in a directory of
+its own behind a lock, so that two runs on one work root leave each other
+alone.
 """
 from __future__ import annotations
 
 import fcntl
+import math
 import os
 import pickle
 import queue
 import shutil
+import signal
 import sys
 import tempfile
 import threading
@@ -59,6 +50,20 @@ _NOT_RUN = -1000
 
 #: the directory, under the scratch base, that this module owns and sweeps
 _ROOT_NAME = "registry_pt_refs"
+
+#: the arrays of one block of the open-shell (T) modules that can be alive at
+#: a statement: the five the aaa block holds, and two of a chained sum
+_OPEN_SHELL_ARRAYS = 7
+
+#: the grid projection at the end of :func:`compute`, outside every PySCF
+#: budget: its peak in MB is this base plus this much per basis function. It
+#: measured 234 MB at import and 6.6 to 11.3 MB per basis function on the
+#: five largest validation species, 900 to 2,246 MB in all.
+_PROBE_BASE_MB = 240
+_PROBE_PER_AO_MB = 12
+
+#: what a child's exit code is when the kernel killed it
+_KILLED = -signal.SIGKILL
 
 
 def ccsd_t_relaxed(mol, tag, orientation_lock):
@@ -367,9 +372,8 @@ def _lock_file(entry):
 
 def _sweep(root):
     """Remove the directory and the lock file of every run whose lock is
-    free: that run has ended or was killed. A starting lock file, made
-    before its run directory exists, goes alone. A lock still held belongs
-    to a live run and is left alone. Returns how many runs were removed."""
+    free (that run has ended or was killed); a lock still held is left
+    alone. Returns how many runs were removed."""
     removed = 0
     try:
         entries = sorted(os.listdir(root))
@@ -412,10 +416,8 @@ def _open_run(root):
     """The directory of this run under ``root``, the path of its lock file,
     and the open handle that holds the lock. The lock file is created under
     a temporary name, locked, and renamed into place; the run directory is
-    made only once its lock is held. In the first microseconds of a run the
-    sweep of another process may take the lock file, which is not locked
-    yet; the run then begins again. No sweep therefore ever sees an unlocked
-    lock file under its final name, nor a directory without its lock file."""
+    made only once its lock is held. A sweep of another process that takes
+    the file before it is locked only makes the run begin again."""
     os.makedirs(root, exist_ok=True)
     while True:
         descriptor, starting = tempfile.mkstemp(
@@ -447,10 +449,9 @@ def _open_run(root):
 
 def _close_run(run_dir, lock_path, handle, desc, say):
     """End a run: its directory goes first, and its lock file goes only once
-    the directory is gone. A directory that cannot be removed keeps its lock
-    file, free, for the next sweep, and says so. The lock is released last.
-    A second call on one run (an interrupt that lands as the first worker
-    starts) finds the directory gone and only releases."""
+    the directory is gone; a directory that cannot be removed keeps its lock
+    file, free, for the next sweep, and says so. A second call on one run
+    finds the directory gone and only releases the lock."""
     try:
         if os.path.isdir(run_dir):
             shutil.rmtree(run_dir, ignore_errors=True)
@@ -461,6 +462,133 @@ def _close_run(run_dir, lock_path, handle, desc, say):
                 _unlink(lock_path)
     finally:
         handle.close()
+
+
+# ---------------------------------------------------------------------------
+# The memory a child needs
+# ---------------------------------------------------------------------------
+
+
+def _read_text(path):
+    """The text of a file, or None when it cannot be read."""
+    try:
+        with open(path) as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def _open_shell_bound_mb(nocca, noccb, nvira, nvirb):
+    """The memory the open-shell (T) intermediates of PySCF rise by, in MB:
+    eight bytes times the largest number of elements that can be alive at the
+    worst statement of a block. ``uccsd_t_lambda.make_intermediates`` and
+    ``uccsd_t_rdm._gamma1_intermediates`` hold whole arrays and read no
+    budget. With aaa = nocca**3 * nvira**3, bbb = noccb**3 * nvirb**3, baa =
+    noccb * nocca**2 * nvirb * nvira**2, and bba = nocca * noccb**2 * nvira *
+    nvirb**2, the peaks are seven arrays of the aaa block, five of it and two
+    of the bbb block at the turn, one block's last array and seven of the
+    next in each block after. To the largest of these go three (o,v,v,v)
+    arrays of each spin, nocca * nvira**3 and noccb * nvirb**3, for the
+    integral copies the statements make. Both calls, run with their einsum on
+    arrays of ones at seven shapes from (3, 2, 10, 11) to (10, 12, 40, 41),
+    allocated 2.6 to 26% less than this bound. At the production footing it
+    states n2ohts (12, 11, 120, 121) at 166,308 MB and RKT17 (14, 12, 87,
+    89) at 96,905 MB."""
+    aaa = nocca**3 * nvira**3
+    bbb = noccb**3 * nvirb**3
+    baa = noccb * nocca**2 * nvirb * nvira**2
+    bba = nocca * noccb**2 * nvira * nvirb**2
+    seven = _OPEN_SHELL_ARRAYS
+    largest = max(seven * aaa, (seven - 2) * aaa + 2 * bbb, aaa + seven * bbb,
+                  bbb + seven * baa, baa + seven * bba)
+    return (largest + 3 * (nocca * nvira**3 + noccb * nvirb**3)) * 8 / 2**20
+
+
+def memory_need_mb(job):
+    """The memory the child of ``job`` may need at its peak, in MB of 2**20
+    bytes, or None when its molecule cannot be built or its budget read (the
+    child then fails at its first step and takes no memory). The base is the
+    larger of the child's PySCF budget and of the grid projection at the end
+    of :func:`compute`, which no budget covers. The budget is the
+    environment's ``PYSCF_MAX_MEMORY`` when it is set, which a child reads as
+    it is imported, and the molecule's ``max_memory`` otherwise; PySCF counts
+    a MB as 1e6 bytes. A closed-shell system needs the base alone: PySCF
+    sizes every blocked stage from the budget, and n2o at the production
+    footing peaked at 3,108 MB under 4,000. An open-shell system needs the
+    base plus :func:`_open_shell_bound_mb`.
+    """
+    try:
+        mol = gto.M(atom=job["atom"], basis=job["basis"], charge=job["charge"],
+                    spin=job["spin"], verbose=0)
+        budget = (int(os.environ["PYSCF_MAX_MEMORY"]) * 1e6 / 2**20
+                  if "PYSCF_MAX_MEMORY" in os.environ
+                  else mol.max_memory * 1e6 / 2**20)
+    except Exception:  # noqa: BLE001 -- the child fails the same way itself
+        return None
+    base = max(budget, _PROBE_BASE_MB + _PROBE_PER_AO_MB * mol.nao)
+    if mol.spin == 0:
+        return math.ceil(base)
+    nocca = (mol.nelectron + mol.spin) // 2
+    noccb = (mol.nelectron - mol.spin) // 2
+    return math.ceil(base + _open_shell_bound_mb(nocca, noccb,
+                                                 mol.nao - nocca,
+                                                 mol.nao - noccb))
+
+
+def _room_mb(read=None):
+    """The memory free for children now, in MB; None when no source can be
+    read or a line of one is malformed, which leaves no limit. The room is
+    the smaller of what the cgroup hierarchy allows (cgroup v2:
+    ``memory.max`` less ``memory.current`` at the calling process's cgroup
+    and at each of its parents; a limit of ``max`` is none) and of
+    ``MemAvailable``. ``read`` gives a file's text, or None when it cannot be
+    read; by default it reads the file system."""
+    read = read or _read_text
+    rooms = []
+    group = read("/proc/self/cgroup")
+    if group is not None:
+        for line in group.splitlines():
+            _, separator, path = line.partition("::")
+            if not separator:
+                continue          # cgroup v1 names its hierarchies differently
+            while True:
+                limit = read(f"/sys/fs/cgroup{path}/memory.max")
+                current = read(f"/sys/fs/cgroup{path}/memory.current")
+                if (limit is not None and current is not None
+                        and limit.strip() != "max"):
+                    try:
+                        rooms.append((int(limit) - int(current)) // 2**20)
+                    except ValueError:
+                        return None
+                if path in ("", "/"):
+                    break
+                path = path.rpartition("/")[0] or "/"
+    info = read("/proc/meminfo")
+    if info is not None:
+        for line in info.splitlines():
+            if line.startswith("MemAvailable:"):
+                try:
+                    rooms.append(int(line.split()[1]) * 1024 // 2**20)
+                except (ValueError, IndexError):
+                    return None
+                break
+    return min(rooms) if rooms else None
+
+
+def _peak_of(job_path):
+    """The peak resident memory a child wrote beside its job file, in MB, or
+    None when it wrote none (a killed child, or a child that is not this
+    module's)."""
+    text = _read_text(job_path + ".peak")
+    try:
+        return int(text) if text is not None else None
+    except ValueError:
+        return None
+
+
+def _peak_text(peak):
+    """The peak of a child as its line carries it; empty when it wrote none."""
+    return f", peak {peak} MB" if peak is not None else ""
 
 
 # ---------------------------------------------------------------------------
@@ -536,7 +664,7 @@ def _say(say, line):
 
 def run_references(jobs, *, log_dir, desc="references", demote=False, say=print,
                    child_command=None, tmp_root=None, cores=None, cap=None,
-                   heartbeat_s=1800.0):
+                   heartbeat_s=1800.0, memory_mb=None):
     """Compute the references that are missing, one child per system.
 
     ``jobs`` come from :func:`corpus_job`, :func:`path_point_job`, and
@@ -546,17 +674,27 @@ def run_references(jobs, *, log_dir, desc="references", demote=False, say=print,
     under ``cap`` (:func:`split_cores`). Each child is pinned to its share,
     runs with that many threads in its three pools and a scratch directory
     of its own, and logs to ``log_dir/<name>.ref.log``. The scratch of a run
-    lives in a directory of its own under ``registry_pt_refs`` beneath
-    ``tmp_root`` (the environment's ``PYSCF_TMPDIR``, else
-    ``log_dir/pyscf_tmp``), behind a lock that is held until its last child
-    has ended; the scratch of a run whose lock is free is removed before the
-    first child starts. With ``demote`` the exit code :data:`DEMOTED` is
-    announced and the queue goes on; every other non-zero exit is a failure,
-    after which no further child starts and the running ones are waited for.
-    Returns ``(name, exit code)`` in the order the children ended; raises
-    ``RuntimeError`` naming every failed system. Interrupted in the calling
-    thread, it claims nothing further and returns at once while the children
-    running finish theirs.
+    lives in a directory of its own behind a lock that is held until its last
+    child has ended.
+
+    A child is admitted by the memory it needs (:func:`memory_need_mb`): it
+    starts when no other runs, or when the room less the needs of the running
+    children covers its need. The room is ``memory_mb``, or else what the
+    node offers (:func:`_room_mb`); with neither there is no limit. A child
+    that does not fit is held and examined first at every end; when nothing
+    runs it starts even beyond the room, and the queue says so. Each queue
+    reads the room for its own children alone.
+
+    With ``demote`` the exit code :data:`DEMOTED` is announced and the queue
+    goes on; every other non-zero exit is a failure, after which no further
+    child starts. The one exception is a child the kernel killed while others
+    ran beside it, at its start or at its end: it runs once more, alone, once
+    the running ones have ended. Returns ``(name, exit code)`` in the order
+    the children ended, the killed attempt included; raises ``RuntimeError``
+    naming every failed system and every child killed beside others whose
+    second run never came, or the error a worker ended by and the systems then
+    left. Interrupted in the calling thread, it claims nothing further and
+    raises at once while the children running finish theirs.
     """
     jobs = list(jobs)
     todo = [job for job in jobs if not os.path.isfile(job["out"])]
@@ -580,6 +718,11 @@ def run_references(jobs, *, log_dir, desc="references", demote=False, say=print,
     shares = split_cores(cores, cap)
     say(f"{desc}: {len(shares)} children at a time on shares of "
         f"{_listing([len(share) for share in shares])} cores")
+    needs = {job["name"]: memory_need_mb(job) for job in todo}
+    room_now = memory_mb if memory_mb is not None else _room_mb()
+    if room_now is not None:
+        say(f"{desc}: {room_now} MB of memory for the children, a child "
+            f"admitted by the memory it needs")
     os.makedirs(log_dir, exist_ok=True)
     root = _scratch_root(tmp_root, log_dir)
     os.makedirs(root, exist_ok=True)
@@ -590,15 +733,91 @@ def run_references(jobs, *, log_dir, desc="references", demote=False, say=print,
     run_dir, lock_path, lock_handle = _open_run(root)
     launcher = child_command or _child_command
     lock = threading.Lock()
+    changed = threading.Condition(lock)
     pending, free = queue.Queue(), queue.Queue()
     for job in todo:
         pending.put(job)
     for share in shares:
         free.put(share)
-    ended, failed, running = [], [], {}
+    ended, failed, lost, running = [], [], [], {}
+    held, solo, retried = [], [], set()
+    exclusive = [None]
     active = [0]
     stop = threading.Event()
     beat = [0.0]
+
+    def room():
+        """The memory free for children, in MB; None when nothing limits."""
+        return memory_mb if memory_mb is not None else _room_mb()
+
+    def fits(job):
+        """Whether ``job`` may start now; the lock is held. No child running
+        means yes. A system of unknown need takes no memory: its child fails
+        at its first step. A retry running alone admits nobody."""
+        if not running:
+            return True
+        if exclusive[0] is not None:
+            return False
+        need = needs[job["name"]]
+        if need is None:
+            return True
+        free_now = room()
+        if free_now is None:
+            return True
+        used = sum(needs[name] for name in running if needs[name] is not None)
+        return free_now - used >= need
+
+    def claim(lines):
+        """The job to start now, or None; the lock is held. A retry waits for
+        the running children to end and then goes alone. Then the held
+        children go in their order, and the pending ones in theirs: a pending
+        child that does not fit is held, and its line goes into ``lines``,
+        which is said once the lock is released."""
+        if solo:
+            if running:
+                return None
+            job = solo.pop(0)
+            exclusive[0] = job["name"]
+            return job
+        for index, job in enumerate(held):
+            if fits(job):
+                return held.pop(index)
+        while True:
+            try:
+                job = pending.get_nowait()
+            except queue.Empty:
+                return None
+            if fits(job):
+                return job
+            lines.append(f"  {job['name']}: needs about "
+                         f"{needs[job['name']]} MB; waiting for memory")
+            held.append(job)
+
+    def admitted(lines):
+        """The job a worker starts now, or None. The lock is held, and the
+        job is entered among the running children before the lock is let go,
+        so that no other worker weighs the room without it; the entry keeps
+        the time of the start and the children that ran beside it."""
+        job = claim(lines)
+        if job is not None:
+            running[job["name"]] = [time.time(), len(running)]
+        return job
+
+    def note_alone(job):
+        """The line of a child that starts alone with a need beyond the room.
+        Said outside the lock, where the room is read."""
+        need = needs[job["name"]]
+        if running[job["name"]][1] or need is None:
+            return
+        free_now = room()
+        if free_now is not None and need > free_now:
+            _say(say, f"  {job['name']}: it needs about {need} MB, {free_now} MB "
+                      f"are free, and it runs alone")
+
+    def announce(lines):
+        """Say the lines a claim under the lock collected."""
+        for line in lines:
+            _say(say, line)
 
     def heartbeat():
         with lock:
@@ -608,7 +827,7 @@ def run_references(jobs, *, log_dir, desc="references", demote=False, say=print,
                 beat[0] = time.time()
         if due and waiting:
             ages = [f"{name} ({(time.time() - started) / 60:.0f} min)"
-                    for name, started in waiting]
+                    for name, (started, _others) in waiting]
             _say(say, f"{desc}: {len(waiting)} children still running: "
                       f"{_listing(ages)}")
 
@@ -638,11 +857,15 @@ def run_references(jobs, *, log_dir, desc="references", demote=False, say=print,
                 shutil.rmtree(scratch, ignore_errors=True)
         except BaseException:
             _unlink(job_path)
+            _unlink(job_path + ".peak")
             raise
+        peak = _peak_of(job_path)
         _unlink(job_path)
+        _unlink(job_path + ".peak")
         tail = _last_line(log_path)
         _say(say, f"  {name}: {(time.time() - clock) / 60:.1f} min, "
-                  f"exit {code}  {tail}".rstrip())
+                  f"exit {code if code >= 0 else _exit(code)}"
+                  f"{_peak_text(peak)}  {tail}".rstrip())
         return code
 
     def worker():
@@ -650,37 +873,77 @@ def run_references(jobs, *, log_dir, desc="references", demote=False, say=print,
         try:
             with lock:
                 active[0] += 1
+            share = free.get()
             while True:
-                with lock:
-                    share = free.get()
-                    if stop.is_set() or failed:
+                # the lines a claim collects are said once the lock is let go:
+                # a stream that stalls must not hold the queue
+                lines = []
+                with changed:
+                    if stop.is_set() or failed or lost:
                         free.put(share)
                         return
-                    try:
-                        job = pending.get_nowait()
-                    except queue.Empty:
+                    job = admitted(lines)
+                    if job is None and pending.empty() and not held and not solo:
                         free.put(share)
                         return
-                    running[job["name"]] = time.time()
+                announce(lines)
+                if job is None:
+                    lines = []
+                    with changed:
+                        # a child may have ended while the lines were out
+                        job = admitted(lines)
+                        if job is None and not lines:
+                            # children remain and none fits: a child that
+                            # ends wakes the workers
+                            changed.wait()
+                    announce(lines)
+                    if job is None:
+                        continue
+                name = job["name"]
+                again = exclusive[0] == name
+                note_alone(job)
+                if again:
+                    _say(say, f"  {name}: running again alone")
                 try:
                     code = start(job, share)
                 except Exception as exc:  # noqa: BLE001 -- that system's failure
                     try:
-                        with open(os.path.join(log_dir, f"{job['name']}.ref.log"),
+                        with open(os.path.join(log_dir, f"{name}.ref.log"),
                                   "a") as stream:
                             stream.write(f"# could not run: "
                                          f"{type(exc).__name__}: {exc}\n")
                     except OSError:
                         pass
-                    _say(say, f"  {job['name']}: could not run "
+                    _say(say, f"  {name}: could not run "
                               f"({type(exc).__name__}: {exc})")
                     code = _NOT_RUN
-                with lock:
-                    del running[job["name"]]
+                with changed:
+                    others = running.pop(name)[1]
+                    if exclusive[0] == name:
+                        exclusive[0] = None
                     free.put(share)
-                    ended.append((job["name"], code))
+                    ended.append((name, code))
+                    lines = []
                     if not (code == 0 or (demote and code == DEMOTED)):
-                        failed.append((job, code))
+                        # the children beside it at its start or at its end
+                        company = others or len(running)
+                        if (code == _KILLED and company
+                                and name not in retried
+                                and not stop.is_set()):
+                            retried.add(name)
+                            solo.append(job)
+                            lines.append(
+                                f"  {name}: killed while {company} "
+                                f"other {'children' if company > 1 else 'child'} "
+                                f"ran; it will run again alone after they end")
+                        else:
+                            failed.append((job, code))
+                    changed.notify_all()
+                announce(lines)
+        except Exception as exc:  # noqa: BLE001 -- the calling thread reports it
+            with changed:
+                lost.append(exc)
+                changed.notify_all()
         finally:
             with lock:
                 active[0] -= 1
@@ -705,30 +968,67 @@ def run_references(jobs, *, log_dir, desc="references", demote=False, say=print,
         # an interrupt in the calling thread: nothing further is claimed,
         # and the workers running clean up when their children have ended
         stop.set()
+        with changed:
+            changed.notify_all()
         if started == 0:
             _close_run(run_dir, lock_path, lock_handle, desc, say)
         raise
+    if lost:
+        # a worker ended by an exception, and none claimed after it: the
+        # systems not ended were not computed
+        computed = {name for name, _code in ended}
+        left = [name for name in names if name not in computed]
+        raise RuntimeError(f"{desc}: the queue ended by "
+                           f"{type(lost[0]).__name__}: {lost[0]}; not computed: "
+                           f"{left}; failed: {[job['name'] for job, _ in failed]}")
     if failed:
         names = "; ".join(
             f"{job['name']} ({_exit(code)}; log "
             f"{os.path.join(log_dir, job['name'] + '.ref.log')})"
             for job, code in failed)
-        raise RuntimeError(f"{desc}: {len(failed)} of {len(ended)} children "
-                           f"failed: {names}")
+        # a child killed beside others waits to run again alone; when the
+        # queue ends first that run never comes, and no record was written
+        untried = [job["name"] for job in solo]
+        raise RuntimeError(
+            f"{desc}: {len(failed)} of {len(ended)} children failed: {names}"
+            + (f"; killed beside other children and not run again: "
+               f"{_listing(untried)}" if untried else ""))
     return ended
+
+
+def _write_peak(path):
+    """The peak resident memory of this process, in MB, written to ``path``.
+    Nothing is written, and nothing is raised, when it cannot be read or
+    written: the peak is a convenience, the solve's result is not."""
+    text = _read_text("/proc/self/status")
+    if text is None:
+        return
+    for line in text.splitlines():
+        if line.startswith("VmHWM:"):
+            try:
+                with open(path, "w") as handle:
+                    handle.write(f"{int(line.split()[1]) // 1024}\n")
+            except (OSError, ValueError, IndexError):
+                return
+            return
 
 
 def main(argv=None):
     """The child's entry: the record of the pickled job named on the command
-    line. Returns ``compute``'s code; an exception ends the child with the
-    interpreter's traceback in its log."""
+    line. Returns ``compute``'s code, or ends with its traceback in the log.
+    The peak resident memory of the process, in MB, is written to ``<job
+    file>.peak`` at the end whether or not the record was made; the queue
+    prints it and removes the file."""
     # The pickle is the plain dictionary this process's parent wrote into
     # its own log directory a moment earlier, as the pretraining cell hands
     # its child a pickled spec; no other file is loaded here.
     argv = sys.argv[1:] if argv is None else argv
     with open(argv[0], "rb") as handle:
         job = pickle.load(handle)
-    return compute(job)
+    try:
+        return compute(job)
+    finally:
+        _write_peak(argv[0] + ".peak")
 
 
 if __name__ == "__main__":
